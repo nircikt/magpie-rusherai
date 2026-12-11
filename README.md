@@ -66,8 +66,8 @@ OpenAI 兼容：`/v1/chat/completions`（流式/非流式）、`/v1/models`。�
 
 | 工具 | 作用 |
 |---|---|
-| `rusherai_status` | worker 健康、登录状态、默认模型的实时可用性（单次探针，40 s 封顶） |
-| `rusherai_models` | 默认测两个模型，逐个 ping 返回状态码/耗时/上游错误原文；`models:[…]` 指定子集（上游连 404 都要 ~45 s，一次别超过两个，否则会撞上宿主的工具时限） |
+| `rusherai_status` | 快速体检：worker 健康、登录状态、模型清单（`{"probe":true}` 才额外探一次聊天端点，约 45 s） |
+| `rusherai_models` | 实测可用性：默认测 `gpt-6-astra`，`models:[…]` 指定子集；上游连 404 都要 ~45 s，一次只测一个，别撞上宿主的工具时限 |
 | `rusherai_checkin` | 周额度签到（窗口滚动 + 余额报告） |
 | `rusherai_balance` | 余额、奖励、邀请次数、邀请码与分享链接 |
 | `rusherai_referral` | `action=info` 看自己的码/待领数；`action=claim` 领自己名下每个有效邀请的 5M；`code=RUSHXXXXXX` 兑换别人的码 |

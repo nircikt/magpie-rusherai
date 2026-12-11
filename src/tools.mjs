@@ -126,9 +126,11 @@ export async function statusInfo(ctx = {}) {
   } catch (error) {
     health = { status: 0, error: String(error?.message ?? error) }
   }
-  // One probe only: the free pool takes 40-55 s to answer even a refusal, and hosts cut a
-  // tool off around 55 s. The full matrix lives in `rusherai_models`.
-  const probes = await mapLimit(["gpt-6-astra"], 1, (m) => pingModel(m, { fetchImpl, signal: ctx.signal, timeoutMs: 45_000 }))
+  // No chat probe by default: the free pool spends 43-52 s on a refusal, which outlives most
+  // hosts' tool deadline. Health + login are fast; availability is `rusherai_models`' job.
+  const probes = ctx.probe
+    ? await mapLimit(["gpt-6-astra"], 1, (m) => pingModel(m, { fetchImpl, signal: ctx.signal, timeoutMs: 45_000 }))
+    : []
   return {
     site: SITE_ORIGIN,
     worker: WORKER_ORIGIN,
@@ -145,8 +147,8 @@ export async function modelsInfo({ models, ...ctx } = {}) {
   const fetchImpl = ctx.fetchImpl ?? fetch
   // A refusal alone costs ~45 s upstream, so a call tests two models by default; ask for a
   // specific subset to cover the rest without hitting the host's tool deadline.
-  const list = Array.isArray(models) && models.length ? models.filter(isKnownModel) : MODEL_IDS.slice(0, 2)
-  const out = await mapLimit(list, 2, (m) => pingModel(m, { fetchImpl, signal: ctx.signal, timeoutMs: 50_000 }))
+  const list = Array.isArray(models) && models.length ? models.filter(isKnownModel) : MODEL_IDS.slice(0, 1)
+  const out = await mapLimit(list, 1, (m) => pingModel(m, { fetchImpl, signal: ctx.signal, timeoutMs: 50_000 }))
   return {
     checkedAt: new Date().toISOString(),
     total: out.length,

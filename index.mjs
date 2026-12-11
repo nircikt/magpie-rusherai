@@ -248,14 +248,18 @@ export const RusherAIPlugin = async (ctx = {}, options = {}) => {
 
     tool: {
       rusherai_status: {
-        description: "RusherAI 体检：worker 健康、当前登录状态、默认模型（gpt-6-astra）的实时可用性。想看别的一次看两个，用 rusherai_models。",
-        args: { type: "object", properties: {}, additionalProperties: false },
-        async execute(_args, ctx = {}) {
-          return JSON.stringify(await statusInfo({ ...toolCtx(), signal: ctx.abort }))
+        description: "RusherAI 体检（快速）：worker 健康、当前登录状态、模型清单。默认不探聊天端点（免费池连拒绝都要 45 秒）；要看可用性用 rusherai_models。",
+        args: {
+          type: "object",
+          properties: { probe: { type: "boolean", description: "true 时额外探一次 gpt-6-astra（约 45 秒）" } },
+          additionalProperties: false,
+        },
+        async execute(args = {}, ctx = {}) {
+          return JSON.stringify(await statusInfo({ ...toolCtx(), signal: ctx.abort, probe: args.probe === true }))
         },
       },
       rusherai_models: {
-        description: "实测 RusherAI 模型此刻哪些能通（每个发一句 ping，返回状态码/耗时/上游错误原文）。默认测前两个模型，可用 models 指定子集（一次别超过两个：上游连 404 都要 45 秒）。",
+        description: "实测某个 RusherAI 模型此刻能不能通（发一句 ping，返回状态码/耗时/上游错误原文）。默认只测 gpt-6-astra；上游免费池连拒绝都要 45 秒，一次只测一个，别塞多个否则会撞上工具时限。",
         args: {
           type: "object",
           properties: { models: { type: "array", items: { type: "string" }, description: "要测的模型 id 子集，默认全部九个" } },
