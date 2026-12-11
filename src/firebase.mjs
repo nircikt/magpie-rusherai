@@ -35,12 +35,38 @@ async function readJson(res) {
   try { return JSON.parse(text) } catch { return { message: text } }
 }
 
+// A7: surface Firebase auth failures in Chinese instead of raw EMAIL_EXISTS / INVALID_LOGIN_CREDENTIALS.
+const AUTH_MESSAGES = {
+  EMAIL_EXISTS: "该邮箱已注册，请改用「邮箱 + 密码」登录",
+  INVALID_LOGIN_CREDENTIALS: "邮箱或密码不对",
+  INVALID_PASSWORD: "邮箱或密码不对",
+  EMAIL_NOT_FOUND: "该邮箱未注册",
+  WEAK_PASSWORD: "密码太弱（至少 6 位）",
+  INVALID_EMAIL: "邮箱格式不对",
+  INVALID_REFRESH_TOKEN: "登录已失效（refresh token 被吊销或改密），请在 RusherAI 卡片重新登录",
+  TOKEN_EXPIRED: "登录已过期，请重新登录",
+  USER_DISABLED: "账号已被停用",
+  INVALID_ID_TOKEN: "登录态无效，请重新登录",
+  OPERATION_NOT_ALLOWED: "站点未开放该登录方式",
+}
+
 function firebaseError(status, payload) {
-  const msg = payload?.error?.message ?? payload?.message ?? `Firebase ${status}`
-  const err = new Error(msg)
+  const raw = payload?.error?.message ?? payload?.message ?? `Firebase ${status}`
+  const code = payload?.error?.status ?? payload?.error?.code
+  const err = new Error(AUTH_MESSAGES[String(raw).toUpperCase()] ?? raw)
   err.status = status
-  err.code = payload?.error?.status ?? payload?.error?.code
+  err.code = code
+  err.rawMessage = raw
   return err
+}
+
+// C1: a permanently dead credential (revoked / password changed / disabled) must mark the account
+// expired so the host stops routing to it and prompts re-login — NOT "kept" (silent dead account).
+// Transient network / 5xx failures stay "kept". Detection uses the raw upstream code, not the
+// human-facing (possibly translated) message.
+export function isTerminalAuthError(error) {
+  const s = String(error?.rawMessage ?? error?.code ?? error?.message ?? "").toUpperCase()
+  return /INVALID_REFRESH_TOKEN|TOKEN_EXPIRED|USER_DISABLED|EMAIL_NOT_FOUND|INVALID_ID_TOKEN|INVALID_GRANT/.test(s)
 }
 
 // ---- auth ---------------------------------------------------------------------------------

@@ -3,8 +3,8 @@ import assert from "node:assert/strict"
 import { mkdtempSync, writeFileSync, rmSync, existsSync, readFileSync, unlinkSync, utimesSync } from "node:fs"
 import { tmpdir } from "node:os"
 import path from "node:path"
-import { checkinInfo, balanceInfo, referralInfo, loadAccount, pingModel, withClaimLock } from "../src/tools.mjs"
-import { summarizeProfile, makeReferralCode, toFirestore, fromFirestore, commit, runQuery, cachedSession, invalidateSession, __resetSessionCache, usageCacheGet, usageCacheSet, __resetUsageCache, WEEK_MS, WEEKLY_TOKENS } from "../src/firebase.mjs"
+import { checkinInfo, checkinAndClaim, balanceInfo, referralInfo, loadAccount, pingModel, withClaimLock } from "../src/tools.mjs"
+import { summarizeProfile, makeReferralCode, toFirestore, fromFirestore, commit, runQuery, cachedSession, invalidateSession, __resetSessionCache, usageCacheGet, usageCacheSet, __resetUsageCache, WEEK_MS, WEEKLY_TOKENS, signUpWithPassword, isTerminalAuthError } from "../src/firebase.mjs"
 
 beforeEach(() => { __resetSessionCache(); __resetUsageCache() })
 
@@ -464,4 +464,49 @@ test("a stale claim lock is reclaimed atomically so a crash cannot deadlock clai
   await withClaimLock(uid, async () => { ran = true })
   assert.equal(ran, true, "the stale lock must be reclaimed via atomic rename")
   assert.equal(existsSync(lockFile), false, "our own lock is released after fn completes")
+})
+
+test("checkinAndClaim auto-claims pending invites and reports credit/until (daily activity)", async () => {
+  const dir = accountDir()
+  const fetchImpl = fakeFirestore({ profile: baseProfile({ claimedRefs: [] }) })
+  const r = await checkinAndClaim({ directory: dir, fetchImpl })
+  assert.equal(r.claimed, 1, "the pending invite under this uid must be auto-claimed")
+  assert.equal(r.credit, 5_000_000)
+  assert.equal(r.outcome, "claimed")
+  assert.match(r.message, /自动领取 1 个邀请奖励/)
+  assert.ok(r.until, "until (periodEnds RFC3339) must be present for the host card")
+  assert.ok(fetchImpl.calls.some((c) => c.url.includes(":commit")), "the invite bonus must be committed")
+  rmSync(dir, { recursive: true, force: true })
+})
+
+test("checkinAndClaim with nothing to claim is 'done', no fabricated credit", async () => {
+  const dir = accountDir()
+  const fetchImpl = fakeFirestore({ profile: baseProfile({ claimedRefs: [UID] }) })
+  const r = await checkinAndClaim({ directory: dir, fetchImpl })
+  assert.equal(r.claimed, 0)
+  assert.equal(r.outcome, "done")
+  assert.equal(r.credit, undefined)
+  rmSync(dir, { recursive: true, force: true })
+})
+
+test("checkinAndClaim honours the host-supplied account, not the stored last-login (A1)", async () => {
+  const dir = accountDir() // store refresh = REFRESH-TOKEN-VALUE
+  const fetchImpl = fakeFirestore({ profile: baseProfile({ claimedRefs: [UID] }) })
+  await checkinAndClaim({ directory: dir, fetchImpl, account: { refresh: "HOST-REFRESH", uid: UID, email: "host@example.com" } })
+  const mint = fetchImpl.calls.find((c) => c.url.includes("securetoken"))
+  assert.ok(mint && String(mint.body).includes("HOST-REFRESH"), "the mint must use the host account's refresh token")
+  assert.ok(!String(mint.body).includes("REFRESH-TOKEN-VALUE"), "a write must never fall back to a different stored account")
+  rmSync(dir, { recursive: true, force: true })
+})
+
+test("Firebase auth failures surface in Chinese and keep the raw code for terminal detection (A7/C1)", async () => {
+  const fetchImpl = async () => new Response(JSON.stringify({ error: { message: "EMAIL_EXISTS" } }), { status: 400, headers: { "content-type": "application/json" } })
+  await assert.rejects(
+    () => signUpWithPassword({ email: "a@b.c", password: "123456", fetchImpl }),
+    (e) => /已注册/.test(e.message) && e.rawMessage === "EMAIL_EXISTS",
+  )
+  const dead = new Error("登录已失效")
+  dead.rawMessage = "INVALID_REFRESH_TOKEN"
+  assert.equal(isTerminalAuthError(dead), true)
+  assert.equal(isTerminalAuthError(new Error("ECONNRESET")), false, "a network blip is not credential death")
 })

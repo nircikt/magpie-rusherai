@@ -388,8 +388,14 @@ export function createRelay({ fetchImpl, options = {}, state }) {
     const req = parseRequestBody(init?.body)
     const model = isKnownModel(req.model) ? req.model : DEFAULT_MODEL
     const wantStream = req.stream !== false
-    const thinking = options.thinking === true || req.thinking === true || req.rush_thinking === true
-    const deepSearch = options.deepSearch === true || req.deepSearch === true || req.rush_deep_search === true
+    // Map the standard OpenAI reasoning fields magpie's openai-compatible SDK sends for a reasoning
+    // model onto the site's `thinking` toggle, so a per-request 思考档 reaches upstream (the free pool
+    // ignores it — PROBE §4 — but the mapping must exist for protocol completeness). `none/minimal/
+    // disable/off` mean "no thinking"; any other effort level (low/medium/high) turns it on.
+    const effortRaw = req.reasoning_effort ?? (req.reasoning && typeof req.reasoning === "object" ? req.reasoning.effort : undefined)
+    const effortOn = typeof effortRaw === "string" && !["", "none", "minimal", "disable", "off"].includes(effortRaw.toLowerCase())
+    const thinking = options.thinking === true || req.thinking === true || req.rush_thinking === true || req.reasoning === true || effortOn
+    const deepSearch = options.deepSearch === true || req.deepSearch === true || req.rush_deep_search === true || req.web_search === true
     const upstreamBody = buildUpstreamBody({
       model, messages: req.messages, stream: true, thinking, deepSearch,
       systemPrefix: typeof options.systemPrefix === "string" ? options.systemPrefix : "",
@@ -401,11 +407,17 @@ export function createRelay({ fetchImpl, options = {}, state }) {
     // carries its timestamp, and new requests still refresh cooldown, so a recovering pool is
     // picked up within COOLDOWN_MS — no fabricated availability, just no pointless re-ask.
     const freshRefusal = st.lastRefusal && Date.now() - st.lastRefusal.at < REFUSAL_TTL_MS ? st.lastRefusal : null
+    // D1: a 404 here would make the host SHELF all 9 aliases (model-only error) and stop trying
+    // for much longer than the cooldown — availability dropped ~3.4x. A 503/429 + Retry-After keeps
+    // the model registered and tells the host to back off, then resume the probe when cooldown ends.
     if (cooling && freshRefusal) {
-      return errorResponseOf(new ApiError(404, "model_unavailable",
-        `RusherAI: 免费池近期持续拒绝，冷却中（约 ${Math.ceil((st.cooldownUntil - Date.now()) / 1000)} s 后重试）。最近一次真实拒绝（${new Date(freshRefusal.at).toISOString()}）：${freshRefusal.text}`))
+      const wait = Math.max(1, Math.ceil((st.cooldownUntil - Date.now()) / 1000))
+      const e = new ApiError(429, "rate_limited",
+        `RusherAI: 免费池近期持续拒绝，退避 ${wait} s（真实拒绝 ${new Date(freshRefusal.at).toISOString()}：${freshRefusal.text}）`,
+        { retryAfter: wait })
+      return errorResponseOf(e)
     }
-    const raceWidth = cooling ? 1 : Math.min(4, Math.max(1, Number(options.race) || RACE_WIDTH))
+    const raceWidth = cooling ? 1 : Math.min(8, Math.max(1, Number(options.race) || RACE_WIDTH))
     const raceRounds = cooling ? 1 : Math.min(3, Math.max(1, Number(options.rounds) || RACE_ROUNDS))
     const graceMs = cooling ? 0 : Math.max(0, Number(options.grace) >= 0 ? Number(options.grace) : EARLY_EXIT_GRACE_MS)
     // Hard wall-clock budget for the whole turn. A host probe gives up at 60 s and then knows
@@ -458,6 +470,15 @@ export function createRelay({ fetchImpl, options = {}, state }) {
       // Nothing came back in time. Report the deadline, and attach the last real upstream
       // refusal (with its timestamp) so the caller learns why instead of "no answer".
       const fresh = st.lastRefusal && Date.now() - st.lastRefusal.at < REFUSAL_TTL_MS
+      // Efficiency: a turn that timed out while a REAL refusal is on record is the same evidence the
+      // pool is shut as a clean 404 (the free pool's 404 p50 is 46 s, often slower than the 50 s
+      // budget). Feed the cooldown streak here too, otherwise a slow pool NEVER cools down and every
+      // request burns the full budget. Only the no-refusal pure timeout (504) leaves the streak alone.
+      if (fresh && !cooling) {
+        st.emptyStreak += 1
+        if (st.emptyStreak >= 2) { st.cooldownUntil = Date.now() + COOLDOWN_MS; st.emptyStreak = 0 }
+        persist()
+      }
       const seconds = Math.round(budgetMs / 1000)
       const message = fresh
         ? `RusherAI: ${seconds} s 内上游没有应答（免费池会排队）。最近一次真实拒绝（${new Date(st.lastRefusal.at).toISOString()}）：${st.lastRefusal.text}`
@@ -656,7 +677,8 @@ export function createRelay({ fetchImpl, options = {}, state }) {
       headers: {
         "content-type": "text/event-stream; charset=utf-8",
         "cache-control": "no-cache, no-transform",
-        connection: "keep-alive",
+        // C6: no `connection: keep-alive` — HTTP/2 forbids connection-level headers and undici/Bun
+        // may warn or drop them. cache-control + x-accel-buffering are enough to disable buffering.
         "x-accel-buffering": "no",
       },
     })

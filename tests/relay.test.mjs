@@ -249,11 +249,13 @@ test("a shut pool cools down with an instant cached verdict: two empty turns, th
   assert.equal(calls, 3)
   assert.equal((await relay("https://x/v1/chat/completions", init)).status, 404)
   assert.equal(calls, 6)
-  // Cooling + fresh refusal: answered from the cache in ~0 ms, no third upstream round.
+  // D1: the cooldown verdict is a 429+Retry-After (host backs off but does NOT shelve all 9 aliases),
+  // answered from the cache in ~0 ms, no third upstream round.
   const cached = await relay("https://x/v1/chat/completions", init)
-  assert.equal(cached.status, 404)
-  assert.equal(calls, 6)
-  assert.match((await cached.json()).error.message, /冷却中/)
+  assert.equal(cached.status, 429)
+  assert.ok(calls === 6, "cooldown must not re-ask upstream")
+  assert.ok(Number(cached.headers.get("retry-after")) > 0)
+  assert.match((await cached.json()).error.message, /退避/)
 })
 
 test("cooldown survives a gateway re-boot: a fresh relay instance inherits the shared verdict (#11)", async () => {
@@ -268,9 +270,9 @@ test("cooldown survives a gateway re-boot: a fresh relay instance inherits the s
   // Instance B (a brand-new factory boot, fresh closure) must answer from the shared cache, 0 requests.
   const b = createRelay({ fetchImpl })
   const cached = await b("https://x/v1/chat/completions", init)
-  assert.equal(cached.status, 404)
+  assert.equal(cached.status, 429, "cooldown is a 429+Retry-After, not a model-level 404 that shelves every alias")
   assert.equal(calls, 6, "re-booted instance must not re-ask upstream")
-  assert.match((await cached.json()).error.message, /冷却中/)
+  assert.match((await cached.json()).error.message, /退避/)
 })
 
 test("extractText understands the dialects the worker may answer in", () => {
@@ -461,4 +463,44 @@ test("an upstream 429 Retry-After header is honoured over the fixed guess (A8)",
   const res = await relay("https://x/v1/chat/completions", chatInit({ model: "sol", messages: [{ role: "user", content: "hi" }], stream: false }))
   assert.equal(res.status, 429)
   assert.equal(res.headers.get("retry-after"), "3600", "the upstream's own Retry-After must pass through, not the fixed 2 s")
+})
+
+test("standard reasoning_effort maps to the upstream thinking toggle (protocol completeness)", async () => {
+  const fetchImpl = fakeFetch([jsonRes({ content: "ok" })])
+  const relay = createRelay({ fetchImpl })
+  await relay("https://x/v1/chat/completions", chatInit({ model: "terra", messages: [{ role: "user", content: "hi" }], stream: false, reasoning_effort: "high" }))
+  assert.equal(fetchImpl.calls[0].body.thinking, true, "reasoning_effort=high must turn the site's thinking toggle on")
+})
+
+test("reasoning_effort 'none' leaves thinking off", async () => {
+  const fetchImpl = fakeFetch([jsonRes({ content: "ok" })])
+  const relay = createRelay({ fetchImpl })
+  await relay("https://x/v1/chat/completions", chatInit({ model: "terra", messages: [{ role: "user", content: "hi" }], stream: false, reasoning_effort: "none" }))
+  assert.equal(fetchImpl.calls[0].body.thinking, false)
+})
+
+test("race width can go up to 8 — upstream measured 30 concurrent with 0x429 (D3)", async () => {
+  const fetchImpl = fakeFetch([jsonRes({ content: "ok" })])
+  const relay = createRelay({ fetchImpl, options: { race: 8, grace: 0, rounds: 1 } })
+  await relay("https://x/v1/chat/completions", chatInit({ model: "sol", messages: [{ role: "user", content: "hi" }], stream: false }))
+  assert.equal(fetchImpl.calls.length, 8, "8 hedged requests fire (cap raised from 4); ~21.6% hit vs 8.7% at width 3")
+})
+
+test("a slow pool timing out with a real refusal on record still cools down (efficiency)", async () => {
+  let calls = 0
+  const fetchImpl = async () => {
+    calls++
+    if (calls === 1) return jsonRes({ error: "This model is unavailable for free. use a/b" }, 404)()
+    return new Promise(() => {}) // later turns hang past the budget (pool slower than 50 s)
+  }
+  const relay = createRelay({ fetchImpl, options: { race: 1, rounds: 1, grace: 0, deadline: 1200 } })
+  const init = chatInit({ model: "sol", messages: [{ role: "user", content: "hi" }], stream: false })
+  const t1 = await relay("https://x/v1/chat/completions", init)
+  assert.equal(t1.status, 404)
+  const t2 = await relay("https://x/v1/chat/completions", init)
+  assert.equal(t2.status, 404, "a timeout quoting the fresh refusal is a 404 and must feed the cooldown streak")
+  const before = calls
+  const t3 = await relay("https://x/v1/chat/completions", init)
+  assert.equal(t3.status, 429, "cooldown must back off without shelving the model")
+  assert.equal(calls, before, "the third turn must be the instant cached cooldown verdict — zero upstream calls")
 })

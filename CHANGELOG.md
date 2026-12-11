@@ -1,5 +1,41 @@
 # Changelog
 
+## 0.2.7 — 2026-12-11
+
+第五轮全面自检（功能完整性 / 效率 / 协议速度 / 残留 bug，对照 dsh-plugin-dev 技能契约）。独立 audit-r5 子代理 fresh-eyes 审计 + 本人逐文件复核 + 假 fetch 实证。本轮先把站点真实可达能力补全，再修审计确认的正确性缺陷与效率余量。
+
+**功能补全（对照站点真实能力）**
+- **额度卡片按钮（usage.actions + auth.action）**：恰好 4 个可达按钮（宿主硬截前 4），写动作在前——签到·刷新周额度 / 领邀请奖励 / 余额·邀请详情 / 体检·模型清单；仅当 `input.magpie.cardActions===true` 时声明（旧宿主从不调用 action）。匿名下写动作返回登录提示而非抛错。
+- **每日签到自动领邀请（auth.checkin → checkinAndClaim）**：宿主每日（北京时间）派发签到时，周窗口滚动之外自动领取名下每个待领邀请奖励（幂等，claimedRefs 去重 + per-uid 锁），按契约返回 `outcome/credit/until`；领奖失败不阻塞周刷新、不伪造 claimed。
+- **协议映射**：标准 `reasoning_effort`（high/medium/low）→ 上游 `thinking` 开关，`none/minimal/off` 关闭；`web_search:true` → `deepSearch`。
+- **E2 谁邀请了我**：referral info 增 `invitedBy {code,name,uid}`（读已绑定码的公开 referralCodes 文档）。
+- **E3 奖励额度独立窗口**：bonus 以 `aside:true + balance` 的非路由窗口呈现（绝不带 `used`，避免宿主当可耗尽容量 shelve 模型）。
+
+**正确性修复（audit-r5 确认）**
+- **B1 卡片按钮经落盘缓存穿透 cardActions 门禁（本人早先引入）**：`usage()` 曾把含按钮的整体值写进 60s 缓存，致 `cardActions=false` 宿主读缓存拿到 4 个死按钮。改为缓存只存原始 `{plan,windows}`，`withActions()` 仅在 return 处按当前 flag 叠加。
+- **C1 终局 token 失效误报 kept**：吊销/改密/停用此前恒 `signIn:"kept"`（静默死账号）。新增 `isTerminalAuthError`（按 rawMessage/code 判终局码）→ `signIn:"expired"` + 中文提示、不写 5s 缓存；瞬时网络/5xx 仍 kept。
+- **A1 写操作落到别账号**：`auth.checkin`/`auth.action` 此前忽略 `getAuth()` 传入的具体账号、走全局单槽存储。改为 `requireAccount` 优先 `ctx.account`，宿主账号透传进 tools；旋转 token 仅在从存储加载时回写，不覆盖别账号。
+- **B2 签到两个 50s 闸串行 ~106s**：checkinAndClaim 共享预算——周刷新已耗 >35s 则跳过自动领奖（幂等，留待下次签到/手动 claim），不冒半完成超时风险。
+- **B7 过期窗口仍报旧 used%**：读路径改 `used: windowExpired ? 0 : usedPct`，display 注明「窗口已到期，签到后归零」。
+
+**效率 / 协议（侦察实证支撑）**
+- **D1 冷却不再 shelve 9 模型**：冷却期 verdict 由 `404 model_unavailable`（宿主逐模型搁置）改为 `429 rate_limited + Retry-After(剩余秒) + kept`（宿主退避但保留模型注册），可用性不再被冷却放大成「多数时间直接断」。
+- **D3 竞速宽度上限 4→8**：PROBE §7 实测 30 并发 0×429；命中率 1-(1-p)^n，n=8≈21.6% vs n=3≈8.7%（默认仍 3，可调）。
+- **D4 maxConcurrency 1→3**：多 agent 不再串行排队（×竞速宽度仍在实测 30 并发安全区内）。
+- **C6** 删 SSE `connection:keep-alive`（HTTP/2 禁连接级头，undici/Bun 可能告警/丢弃）。
+- **D9** pingModel 探针补 `thinking/deepSearch` 四字段，与真实聊天同形。
+- **A4** statusProfile 复用登录已带的 idToken，省一次 ~300ms securetoken 铸币；**A5** 三条登录路径 metadata.profile 统一 summarizeProfile 形状。
+- **A7** Firebase 鉴权错误中文映射（EMAIL_EXISTS→「该邮箱已注册，请改用邮箱+密码登录」等），保留 rawMessage 供终局判定。
+- **B3** modelsInfo 对未知 id 报告 `ignored`（不静默替换成默认模型）；**B4** balance invites 用真实 `referralCount`（不被 limit:20 截断）。
+
+**经复核不改（披露而非误修）**
+- D2 grace 3s 误杀慢 200：grace 只在真实 404 落定后启动，该 404 是确定拒绝证据，计入冷却正确；预算内无法等满 37s 慢 200 是启发式固有取舍。
+- per-pool 冷却（非 per-model）：PROBE §8 九模型同一免费池同一 404 分支，per-pool 正确。
+- reasoning_content：上游成功帧只发 delta.content，从不发 reasoning_content，「思考文本被吞」不成立。
+- CTX 128k / OUT 32k 为保守猜测；单槽存储（A8/E4 多账号池）为未来项，A1 已收窄写路径风险。
+
+测试 85 → **98**（新增：reasoning_effort 映射×2、慢池超时也冷却、checkinAndClaim 自动领/无可领、usage.actions 门禁+恰 4+写动作可达、auth.action 路由+匿名闸门、B1 缓存不泄露、C1 终局 expired、A1 宿主账号优先、B7/E3 过期窗+奖励窗、A7 中文错误+终局判定、D3 宽 8）；自检 **243** 项通过；FFFD 坏字符 0。
+
 ## 0.2.6 — 2026-12-11
 
 第四轮全面自检（独立 fresh-eyes 审计 + 本人逐文件复核 + 注入 state/fake fetch 实证）后的正确性与健壮性修复。审计同时确认了本轮早先落盘的 R4-1/2/3/4 自查修复。

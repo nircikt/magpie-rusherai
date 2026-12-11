@@ -18,11 +18,21 @@
 import { createRequire } from "node:module"
 import { BASE, CHAT_ENDPOINT, DEFAULT_MODEL, ICON, MODEL_IDS, PROVIDER, PROVIDER_NAME, SITE_ORIGIN, WORKER_ORIGIN, modelsForConfig, modelsForProvider } from "./src/provider.mjs"
 import { createRelay, USER_AGENT } from "./src/relay.mjs"
-import { WEEKLY_TOKENS, WEEK_MS, authRefresh, cachedSession, signInWithPassword, signUpWithPassword, lookupAccount, summarizeProfile, refreshSession, usageCacheGet, usageCacheSet } from "./src/firebase.mjs"
-import { balanceInfo, checkinInfo, ensureProfile, modelsInfo, referralInfo, saveAccount, statusInfo } from "./src/tools.mjs"
+import { WEEKLY_TOKENS, WEEK_MS, authRefresh, cachedSession, signInWithPassword, signUpWithPassword, lookupAccount, summarizeProfile, refreshSession, usageCacheGet, usageCacheSet, isTerminalAuthError } from "./src/firebase.mjs"
+import { balanceInfo, checkinInfo, checkinAndClaim, ensureProfile, modelsInfo, referralInfo, saveAccount, statusInfo } from "./src/tools.mjs"
 
 const VERSION = createRequire(import.meta.url)("./package.json").version
 const USAGE_TIMEOUT_MS = 12_000
+
+// Quota-card buttons (contract §P4 action / battle-tested O14): the host hard-truncates to the FIRST
+// 4, so declare exactly 4 reachable ones, write actions first. Only declared when input.magpie
+// .cardActions === true (older hosts never call auth.action). ids [a-z0-9_-]{1,40}, label ≤40.
+const CARD_ACTIONS = [
+  { id: "checkin", label: "签到·刷新周额度", confirm: "把已满 7 天的周额度 used 归零（站点同款逻辑），并自动领取名下待领邀请奖励？" },
+  { id: "claim", label: "领邀请奖励", confirm: "领取当前账号名下每个有效邀请的 5,000,000 tokens（幂等，不重复领）？" },
+  { id: "balance", label: "余额·邀请详情" },
+  { id: "status", label: "体检·模型清单" },
+]
 
 export const RusherAIPlugin = async (ctx = {}, options = {}) => {
   const fetchImpl = typeof options?.fetch === "function" ? options.fetch : globalThis.fetch
@@ -42,6 +52,9 @@ export const RusherAIPlugin = async (ctx = {}, options = {}) => {
   }
   const relay = createRelay({ fetchImpl, options: relayOptions })
   const toolCtx = (extra = {}) => ({ fetchImpl, directory: ctx?.directory ?? "", ...extra })
+  // Card buttons only when the host advertises cardActions (it then calls auth.action on click).
+  const cardActions = ctx?.magpie?.cardActions === true ? CARD_ACTIONS : null
+  const withActions = (v) => (cardActions ? { ...v, actions: cardActions } : v)
   // usage() cache is disk-backed (firebase.usageCacheGet/Set): the gateway spawns a fresh isolate per
   // request, so a closure Map would never hit (P2-9). Success 60 s / failure 5 s, TTL taken at write.
 
@@ -76,9 +89,13 @@ export const RusherAIPlugin = async (ctx = {}, options = {}) => {
     }
   }
 
+  // A4: reuse the idToken the login/paste response already carries instead of re-minting through
+  // checkinInfo→cachedSession (saves a ~300 ms securetoken round-trip). A5: return the same
+  // summarizeProfile() shape every login path uses, not a raw initialProfile.
   const statusProfile = async (session) => {
-    const account = await checkinInfo(toolCtx())
-    return account?.profile ?? null
+    if (!session?.idToken || !session?.uid) return null
+    const { profile } = await ensureProfile({ idToken: session.idToken, uid: session.uid, email: session.email ?? "", fetchImpl })
+    return summarizeProfile(profile)
   }
 
   return {
@@ -209,7 +226,7 @@ export const RusherAIPlugin = async (ctx = {}, options = {}) => {
                   expires: 0,
                   accountId: mail || fresh.uid,
                   uid: fresh.uid,
-                  metadata: { email: mail, uid: fresh.uid, site: SITE_ORIGIN, profile: profile?.profile ?? undefined, version: VERSION },
+                  metadata: { email: mail, uid: fresh.uid, site: SITE_ORIGIN, weeklyTokens: WEEKLY_TOKENS, profile: profile?.profile ? summarizeProfile(profile.profile) : null, version: VERSION },
                 }
               },
             }
@@ -229,16 +246,19 @@ export const RusherAIPlugin = async (ctx = {}, options = {}) => {
 
       async usage(getAuth, _provider, opts = {}) {
         let auth = null
-        try { auth = await getAuth() } catch { return { error: "读取登录态失败", windows: [], signIn: "kept" } }
+        try { auth = await getAuth() } catch { return withActions({ error: "读取登录态失败", windows: [], signIn: "kept" }) }
         const refresh = authRefresh(auth)
         if (!refresh || refresh === "anonymous") {
-          return { plan: "RusherAI 匿名（无额度卡片）", windows: [] }
+          return withActions({ plan: "RusherAI 匿名（无额度卡片）", windows: [] })
         }
         // Cache by credential identity: success 60 s, failure 5 s (contract §4/P4.3) so routing
         // does not hammer Firebase with refresh+getDoc on every model probe. Disk-backed across
         // isolates; the TTL is taken at write time so a 12 s timeout failure is not cached expired.
+        // B1: the DISK cache stores the raw window value only — actions are added at return time.
+        // Otherwise a cardActions=true host's buttons leak to a 60 s-later cardActions=false host,
+        // which never calls auth.action → 4 dead buttons (host anti-pattern O14).
         const cached = usageCacheGet(refresh)
-        if (cached) return cached
+        if (cached) return withActions(cached)
         // A9: own controller so the 12 s timeout actually aborts the underlying mint/profile fetch
         // (the host may swallow AbortSignal, but we still signal it); a CALLER cancellation is not a
         // provider failure and must not poison the shared disk cache for other isolates.
@@ -258,12 +278,15 @@ export const RusherAIPlugin = async (ctx = {}, options = {}) => {
             })(),
             new Promise((_, reject) => { timer = setTimeout(() => { ctrl.abort(new Error("usage timeout")); reject(new Error("usage timeout")) }, USAGE_TIMEOUT_MS) }),
           ])
+          // C1: terminal credential death (revoked token / password change / disabled account) must
+          // be reported as signIn:"expired" so the host stops routing and asks the user to re-login.
           usageCacheSet(refresh, value, 60_000)
-          return value
+          return withActions(value)
         } catch (error) {
-          const value = { error: String(error?.message ?? error), windows: [], signIn: "kept" }
-          if (!opts?.signal?.aborted) usageCacheSet(refresh, value, 5_000)
-          return value
+          const terminal = isTerminalAuthError(error)
+          const value = { error: String(error?.message ?? error), windows: [], signIn: terminal ? "expired" : "kept" }
+          if (!opts?.signal?.aborted && !terminal) usageCacheSet(refresh, value, 5_000)
+          return withActions(value)
         } finally {
           clearTimeout(timer)
         }
@@ -273,15 +296,54 @@ export const RusherAIPlugin = async (ctx = {}, options = {}) => {
         let auth = null
         try { auth = await getAuth() } catch { return { outcome: "failed", message: "读取登录态失败" } }
         const refresh = authRefresh(auth)
-        if (!refresh || refresh === "anonymous") return { outcome: "inactive", message: "匿名通道没有额度窗口，登录后才有每周 50M 签到" }
+        if (!refresh || refresh === "anonymous") return { outcome: "inactive", message: "匿名通道没有额度窗口，登录后才有每周 50M 签到与邀请奖励" }
         try {
-          const result = await checkinInfo(toolCtx())
+          // Daily host check-in = weekly window roll-over + AUTO-CLAIM pending referral invites, so the
+          // site's two "活动" both happen without a manual tool call. credit/until per contract §P4.
+          const result = await checkinAndClaim({ ...toolCtx(), account: auth })
           return {
             outcome: result.outcome === "claimed" ? "claimed" : result.outcome === "failed" ? "failed" : "done",
             message: result.message,
+            ...(result.credit != null ? { credit: result.credit } : {}),
+            ...(result.until ? { until: result.until } : {}),
           }
         } catch (error) {
           return { outcome: "failed", message: String(error?.message ?? error) }
+        }
+      },
+
+      // Card-button callback (contract §P4 action). The host only invokes ids declared in usage.actions
+      // (the first 4); keep handlers for exactly those. Read-only buttons work anonymously; the two
+      // write actions (checkin/claim) need a logged-in Firebase account.
+      async action(getAuth, _provider, { id, signal } = {}) {
+        let auth = null
+        try { auth = await getAuth() } catch { auth = null }
+        const refresh = authRefresh(auth)
+        const loggedIn = !!refresh && refresh !== "anonymous"
+        const actx = { ...toolCtx(), signal, account: auth }
+        try {
+          if (id === "status") {
+            const r = await statusInfo(actx)
+            return { message: `worker ${r.workerHealth?.status ?? "?"} · 登录 ${r.login?.email ?? "匿名"} · ${r.models?.length ?? 0} 个模型 · 聊天端点免登录` }
+          }
+          if (id === "balance") {
+            if (!loggedIn) return { message: "匿名通道无额度卡片；登录后查周额度/奖励/邀请详情。" }
+            const r = await balanceInfo(actx)
+            return { message: `剩余 ${(r.profile.available / 1e6).toFixed(2)}M / 奖励 ${(r.profile.bonusTokens / 1e6).toFixed(2)}M · 邀请 ${r.invites} 次 · 邀请码 ${r.referralCode ?? "无"}` }
+          }
+          if (id === "checkin") {
+            if (!loggedIn) return { message: "匿名通道没有周额度窗口；登录后才能签到刷新。" }
+            const r = await checkinAndClaim(actx)
+            return { message: r.message }
+          }
+          if (id === "claim") {
+            if (!loggedIn) return { message: "匿名通道不能领邀请奖励；登录后才能领取。" }
+            const r = await referralInfo({ action: "claim", ...actx })
+            return { message: r.claimed > 0 ? `领取 ${r.claimed} 个邀请奖励 +${r.bonus.toLocaleString("en-US")} tokens` : (r.message ?? "没有新的待领邀请") }
+          }
+          return { message: `未知卡片动作：${id}` }
+        } catch (error) {
+          return { message: `动作失败：${String(error?.message ?? error)}` }
         }
       },
     },
@@ -360,11 +422,18 @@ function windowsFrom(raw) {
   if (!s) return []
   return [{
     name: "每周额度",
-    used: s.usedPct,
+    // B7: an expired window means the used counter is stale (site/client rolls it on check-in).
+    // Reflect 0% in the read path instead of reporting a past resetsAt with last week's usage.
+    used: s.windowExpired ? 0 : s.usedPct,
     limit: 100,
     ...(s.periodEnds ? { resetsAt: new Date(s.periodEnds).toISOString() } : {}),
     span: Math.round(WEEK_MS / 1000),
-    display: `${(s.available / 1e6).toFixed(2)}M / ${(s.weeklyTokens / 1e6).toFixed(2)}M`,
+    display: `${(s.available / 1e6).toFixed(2)}M / ${(s.weeklyTokens / 1e6).toFixed(2)}M${s.windowExpired ? "（窗口已到期，签到后归零）" : ""}`,
     aside: s.bonusTokens ? `奖励 ${(s.bonusTokens / 1e6).toFixed(2)}M` : undefined,
-  }]
+  }, ...(s.bonusTokens > 0 ? [{
+    // E3: bonus credit is a separate, non-routing window (contract §P4.3 iron rule 2: aside + balance,
+    // never `used`, or the host will treat it as exhaustible capacity and shelve the model).
+    name: "邀请奖励", aside: true, balance: s.bonusTokens,
+    display: `${(s.bonusTokens / 1e6).toFixed(2)}M 邀请奖励（不参与路由）`,
+  }] : [])]
 }

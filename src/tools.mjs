@@ -67,8 +67,14 @@ export function loadAccount({ directory = "", accountFile } = {}) {
 }
 
 function requireAccount(ctx) {
-  const account = loadAccount({ directory: ctx?.directory ?? "", accountFile: ctx?.accountFile })
-  if (!account || !authRefresh(account)) {
+  // A1: auth.checkin / auth.action receive the SPECIFIC account from the host's getAuth(); honour it
+  // (ctx.account) instead of the global single-slot store, so a weekly roll-over / invite claim never
+  // lands on a DIFFERENT logged-in account. Tools without an explicit account fall back to the store.
+  const explicit = ctx?.account
+  const account = explicit && authRefresh(explicit) && authRefresh(explicit) !== "anonymous"
+    ? explicit
+    : loadAccount({ directory: ctx?.directory ?? "", accountFile: ctx?.accountFile })
+  if (!account || !authRefresh(account) || authRefresh(account) === "anonymous") {
     const err = new Error("当前是匿名通道（聊天可用，但没有账号）：额度/签到/邀请需要一个 Firestore 账号，在 magpie 的 RusherAI 卡片里选「邮箱 + 密码」登录一次即可")
     err.code = "sign_in_required"
     throw err
@@ -79,7 +85,9 @@ function requireAccount(ctx) {
 async function sessionOf(ctx) {
   const account = requireAccount(ctx)
   const fresh = await cachedSession({ refreshToken: authRefresh(account), fetchImpl: ctx?.fetchImpl ?? fetch, signal: ctx?.signal })
-  if (fresh.refreshToken && fresh.refreshToken !== authRefresh(account)) {
+  // Only persist a rotated token back to the single-slot store when we loaded FROM that store; an
+  // explicit host account (ctx.account) must not clobber the stored last-login record.
+  if (!ctx?.account && fresh.refreshToken && fresh.refreshToken !== authRefresh(account)) {
     saveAccount({ ...account, refresh: fresh.refreshToken, idToken: undefined, uid: fresh.uid || account.uid })
   }
   return { idToken: fresh.idToken, uid: fresh.uid || account.uid, email: account.email ?? "" }
@@ -134,7 +142,7 @@ export async function pingModel(model, { fetchImpl = fetch, signal, timeoutMs = 
     const res = await fetchImpl(CHAT_ENDPOINT, {
       method: "POST",
       headers: { "content-type": "application/json", origin: SITE_ORIGIN, "user-agent": USER_AGENT },
-      body: JSON.stringify({ messages: [{ role: "user", content: "ping" }], modelId: model, stream: false }),
+      body: JSON.stringify({ messages: [{ role: "user", content: "ping" }], modelId: model, thinking: false, deepSearch: false, stream: false }),
       signal: combined,
     })
     const text = await res.text().catch(() => "")
@@ -213,7 +221,9 @@ export async function modelsInfo({ models, ...ctx } = {}) {
   const fetchImpl = ctx.fetchImpl ?? fetch
   // A refusal alone costs ~45 s upstream and the host tool deadline is 55 s, so a single call
   // can only ever measure one model. Extra ids are reported in `remaining` for the next call.
-  const known = Array.isArray(models) ? models.filter(isKnownModel) : []
+  const requested = Array.isArray(models) ? models : []
+  const known = requested.filter(isKnownModel)
+  const ignored = requested.filter((m) => !isKnownModel(m)) // B3: don't silently probe a typo as the default
   const list = (known.length ? known : MODEL_IDS).slice(0, 1)
   const out = await mapLimit(list, 1, (m) => pingModel(m, { fetchImpl, signal: ctx.signal, timeoutMs: 50_000 }))
   return {
@@ -222,6 +232,7 @@ export async function modelsInfo({ models, ...ctx } = {}) {
     ok: out.filter((r) => r.ok).length,
     results: out,
     remaining: MODEL_IDS.filter((m) => !list.includes(m)),
+    ...(ignored.length ? { ignored, ignoredNote: "这些 id 不在目录里，已跳过（不静默替换成默认模型）" } : {}),
     note: out.length < (known.length || MODEL_IDS.length) ? "工具时限只够测 1 个模型，其余在 remaining 里，下次再测" : undefined,
   }
 }
@@ -270,6 +281,45 @@ export async function checkinInfo(ctx = {}) {
   })
 }
 
+// The host calls auth.checkin once per day (Beijing time). Beyond the weekly window roll-over, the
+// referral activity is the site's other "签到/活动": auto-claim every pending invite under this account
+// so the user need not call claim by hand. Idempotent (claimedRefs dedup + per-uid lock). A failed
+// invite read never blocks the weekly roll-over, and never fabricates a claim.
+export async function checkinAndClaim(ctx = {}) {
+  const started = Date.now()
+  const checkin = await checkinInfo(ctx)
+  let claim = null
+  let claimError = null
+  // B2: checkinInfo and referralInfo each carry their own 50 s Firestore hard gate; run serially the
+  // worst case is ~100 s, past the host's daily-checkin window (roll-over done, claim half-finished).
+  // If the roll-over already ate most of the budget, skip the auto-claim — it is idempotent, so the
+  // next day's check-in or a manual `claim` picks it up. Never risk a half-done timeout.
+  if (Date.now() - started < 35_000) {
+    try {
+      claim = await referralInfo({ action: "claim", ...ctx })
+    } catch (e) { claimError = String(e?.message ?? e) }
+  } else {
+    claimError = "周刷新已用尽本次预算，邀请奖励留待下次签到或手动 claim"
+  }
+  const claimed = claim?.claimed ?? 0
+  const credit = claimed > 0 ? claim.bonus : undefined
+  const periodEnds = checkin.profile?.periodEnds
+  const until = periodEnds ? new Date(periodEnds).toISOString() : undefined
+  const outcome = checkin.rolledOver || claimed > 0 ? "claimed" : "done"
+  const parts = [checkin.message]
+  if (claimed > 0) parts.push(`自动领取 ${claimed} 个邀请奖励 +${credit.toLocaleString("en-US")} tokens`)
+  else if (claimError) parts.push(`邀请自动领取跳过：${claimError}`)
+  return {
+    outcome,
+    message: parts.join("；"),
+    ...(credit != null ? { credit } : {}),
+    ...(until ? { until } : {}),
+    profile: checkin.profile,
+    rolledOver: checkin.rolledOver,
+    claimed,
+  }
+}
+
 export async function balanceInfo(ctx = {}) {
   const fetchImpl = ctx.fetchImpl ?? fetch
   const signal = ctx.signal
@@ -286,8 +336,9 @@ export async function balanceInfo(ctx = {}) {
       profileCreated: created,
       referralCode: summary.referralCode,
       referralLink: summary.referralCode ? `${SITE_ORIGIN}/?ref=${summary.referralCode}` : null,
-      invites: referrals.length,
+      invites: summary.referralCount ?? referrals.length, // B4: authoritative counter, not the limit:20-truncated row count
       invitees: referrals.slice(0, 10).map((r) => ({ name: r.newUserName ?? "", at: r.createdAt ?? 0 })),
+      ...(referrals.length >= 20 ? { inviteesTruncated: true } : {}),
       ...(invitesQueryError ? { invitesQueryError } : {}),
       weeklyResetInMs: summary.msUntilReset,
     }
@@ -397,6 +448,16 @@ async function referralInfoAuthed({ code, action, ctx, session }) {
 
   if (mode === "info") {
     const { rows, fresh, queryError } = await pendingInvites({ uid, idToken, profile, fetchImpl, signal })
+    // E2: "who invited me" — the bound code's public referralCodes/{code} doc carries the inviter's
+    // display name. One extra read, only when this account is actually bound to an inviter.
+    let invitedBy = null
+    if (summary.referredBy) {
+      const fallback = { code: summary.referredBy, name: "", uid: profile.referredByUid ?? null }
+      try {
+        const inv = await getDoc({ path: `referralCodes/${summary.referredBy}`, idToken, fetchImpl, signal })
+        invitedBy = inv ? { code: summary.referredBy, name: inv.displayName ?? "", uid: inv.uid ?? fallback.uid } : fallback
+      } catch { invitedBy = fallback }
+    }
     return {
       action: "info",
       ownCode: summary.referralCode,
@@ -405,6 +466,7 @@ async function referralInfoAuthed({ code, action, ctx, session }) {
       referralCount: summary.referralCount,
       invitees: rows.length,
       pendingClaim: fresh.length,
+      ...(invitedBy ? { invitedBy } : {}),
       ...(queryError ? { invitesQueryError: queryError } : {}),
       rule: `每个有效邀请 +${REFERRAL_BONUS.toLocaleString("en-US")} tokens（邀请人自领：action=claim）`,
       usage: "兑换别人的邀请码：code=RUSHXXXXXX；领自己的邀请奖励：action=claim",

@@ -6,6 +6,29 @@ import { MODEL_IDS, modelsForConfig, modelsForProvider, CHAT_ENDPOINT } from "..
 const boot = async (options = {}) => RusherAIPlugin({ directory: "" }, { fetch: globalThis.fetch, ...options })
 const authStub = () => async () => ({ type: "api", key: "anonymous" })
 
+// Minimal logged-in fetch: securetoken mint + one existing users/{uid} doc. No network.
+const fakeAuthFetch = (fields, { failToken = false } = {}) => async (url) => {
+  const u = String(url)
+  const J = (obj, status = 200) => new Response(JSON.stringify(obj), { status, headers: { "content-type": "application/json" } })
+  if (u.includes("securetoken")) {
+    if (failToken) return J({ error: { message: "INVALID_REFRESH_TOKEN", status: "INVALID_ARGUMENT" } }, 400)
+    return J({ id_token: "ID-TOKEN", user_id: "uid-1", refresh_token: "REFRESH-X", expires_in: "3600", token_type: "Bearer", project_id: "aichat-1a829" })
+  }
+  if (u.includes("/documents/users/")) {
+    return J({ name: "projects/aichat-1a829/databases/(default)/documents/users/uid-1", fields })
+  }
+  return J({})
+}
+const profileFields = (over = {}) => ({
+  used: { integerValue: "12000000" },
+  periodStart: { integerValue: String(Date.now() - 3_600_000) },
+  bonusTokens: { integerValue: "5000000" },
+  referralCount: { integerValue: "1" },
+  referralCode: { stringValue: "CODE123" },
+  weeklyTokens: { integerValue: "50000000" },
+  ...over,
+})
+
 test("plugin exposes the full surface from a single factory", async () => {
   const plugin = await boot()
   assert.equal(typeof plugin.config, "function")
@@ -85,4 +108,62 @@ test("_internal surface stays available for tests", async () => {
   const plugin = await boot()
   assert.equal(plugin._internal.PROVIDER, "rusherai")
   assert.ok(plugin._internal.VERSION)
+})
+
+test("usage.actions declares exactly 4 reachable buttons only when the host advertises cardActions", async () => {
+  const off = await RusherAIPlugin({ directory: "" }, { fetch: globalThis.fetch })
+  const uOff = await off.auth.usage(async () => ({ key: "anonymous" }))
+  assert.ok(uOff.actions == null, "no buttons when cardActions is not advertised (older host never calls action)")
+  const on = await RusherAIPlugin({ directory: "", magpie: { cardActions: true } }, { fetch: globalThis.fetch })
+  const uOn = await on.auth.usage(async () => ({ key: "anonymous" }))
+  assert.ok(Array.isArray(uOn.actions))
+  assert.equal(uOn.actions.length, 4, "host hard-truncates to the first 4 — declare exactly 4")
+  const ids = uOn.actions.map((a) => a.id)
+  assert.ok(ids.includes("checkin") && ids.includes("claim"), "the two write actions must be reachable within the first 4")
+  for (const a of uOn.actions) {
+    assert.match(a.id, /^[a-z0-9_-]{1,40}$/)
+    assert.ok(a.label.length <= 40)
+    if (a.confirm) assert.ok(a.confirm.length <= 300)
+  }
+})
+
+test("auth.action routes card buttons; write actions need login, unknown id is reported", async () => {
+  const plugin = await RusherAIPlugin({ directory: "", magpie: { cardActions: true } }, { fetch: globalThis.fetch })
+  assert.equal(typeof plugin.auth.action, "function")
+  const anon = async () => ({ key: "anonymous" })
+  assert.match((await plugin.auth.action(anon, {}, { id: "claim" })).message, /登录/, "anonymous cannot claim")
+  assert.match((await plugin.auth.action(anon, {}, { id: "checkin" })).message, /登录/, "anonymous cannot check in")
+  assert.match((await plugin.auth.action(anon, {}, { id: "balance" })).message, /登录/, "anonymous has no quota card")
+  assert.match((await plugin.auth.action(anon, {}, { id: "nope" })).message, /未知/)
+})
+
+test("usage.actions never leak through the disk cache to a cardActions=false host (B1)", async () => {
+  const fetchImpl = fakeAuthFetch(profileFields())
+  const getAuth = async () => ({ type: "api", key: "REFRESH-LEAK-TEST" })
+  const on = await RusherAIPlugin({ directory: "", magpie: { cardActions: true } }, { fetch: fetchImpl })
+  const uOn = await on.auth.usage(getAuth)
+  assert.ok(Array.isArray(uOn.actions) && uOn.actions.length === 4, "cardActions host gets 4 buttons")
+  // A second factory WITHOUT cardActions hits the 60 s disk cache; it must NOT inherit the buttons.
+  const off = await RusherAIPlugin({ directory: "" }, { fetch: fetchImpl })
+  const uOff = await off.auth.usage(getAuth)
+  assert.ok(uOff.actions == null, "cached value must not carry actions into a cardActions=false host (dead buttons)")
+  assert.ok(Array.isArray(uOff.windows), "the window data itself is still served from cache")
+})
+
+test("a permanently dead refresh token marks the account expired, not kept (C1)", async () => {
+  const plugin = await RusherAIPlugin({ directory: "" }, { fetch: fakeAuthFetch({}, { failToken: true }) })
+  const u = await plugin.auth.usage(async () => ({ type: "api", key: "REFRESH-DEAD" }))
+  assert.equal(u.signIn, "expired", "terminal credential death must stop routing and prompt re-login")
+  assert.match(u.error, /重新登录/)
+})
+
+test("an expired weekly window reads 0% and bonus credit is a separate non-routing window (B7/E3)", async () => {
+  const fields = profileFields({ used: { integerValue: "40000000" }, periodStart: { integerValue: String(Date.now() - 8 * 86_400_000) } })
+  const plugin = await RusherAIPlugin({ directory: "" }, { fetch: fakeAuthFetch(fields) })
+  const u = await plugin.auth.usage(async () => ({ type: "api", key: "REFRESH-EXPIRED" }))
+  const weekly = u.windows.find((w) => w.name === "每周额度")
+  assert.equal(weekly.used, 0, "an expired window must not report last week's stale usage")
+  const bonus = u.windows.find((w) => w.aside === true)
+  assert.ok(bonus && bonus.balance === 5_000_000, "bonus credit is an aside window with a balance")
+  assert.ok(bonus.used == null, "a non-routing aside window must never carry `used`")
 })
