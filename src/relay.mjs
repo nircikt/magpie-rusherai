@@ -459,6 +459,22 @@ export function createRelay({ fetchImpl, options = {}, state }) {
     // Load fresh per request so this isolate sees verdicts written by other isolates.
     const st = state ?? (IS_TEST ? testState : loadDiskState())
     const persist = () => { if (!state && !IS_TEST) saveDiskState(st) }
+    // R13-D1: EVERY non-success write goes through here. `st` was loaded when the request started, so
+    // on production (one isolate per request) it can be tens of seconds stale: another isolate may have
+    // established the cooldown in between. Writing `st` wholesale then erased that verdict — measured
+    // with three CONCURRENT dead turns (1000/1500/2500 ms): the middle one established the cooldown and
+    // answered 429, the last one (started before, finished after) wrote its stale `cooldownUntil:0` back,
+    // leaving cooling=false and reopening exactly the gateway-504 amplification R12 closed. Adopting the
+    // disk verdict before writing makes an empty turn unable to lower a live cooldown. `noteContent` and
+    // the 200-header path keep plain `persist()` because clearing on a real success is deliberate.
+    const persistVerdict = () => {
+      if (state || IS_TEST) { persist(); return }
+      const disk = loadDiskState()
+      if (disk.cooldownUntil > Date.now()) st.cooldownUntil = Math.max(st.cooldownUntil, disk.cooldownUntil)
+      if (!st.lastRefusal && disk.lastRefusal) st.lastRefusal = disk.lastRefusal
+      else if (disk.lastRefusal && st.lastRefusal && disk.lastRefusal.at > st.lastRefusal.at) st.lastRefusal = disk.lastRefusal
+      saveDiskState(st)
+    }
     const req = parseRequestBody(init?.body)
     const model = isKnownModel(req.model) ? req.model : DEFAULT_MODEL
     const wantStream = req.stream !== false
@@ -531,12 +547,10 @@ export function createRelay({ fetchImpl, options = {}, state }) {
         const streak = countTicks()
         const disk = loadDiskState()
         if (!st.lastRefusal && disk.lastRefusal) st.lastRefusal = disk.lastRefusal
-        // R13-D1: another isolate may have established cooldown between our request start and now.
-        // Adopt the disk's cooldown so a stale snapshot never overwrites a live one back to 0.
-        if (disk.cooldownUntil > Date.now()) st.cooldownUntil = Math.max(st.cooldownUntil, disk.cooldownUntil)
         if (streak >= 2) { st.cooldownUntil = Date.now() + COOLDOWN_MS; clearTicks(); st.emptyStreak = 0 }
         else st.emptyStreak = streak
-        persist()
+        // R13-D1: adopt any cooldown another isolate established before writing (see persistVerdict).
+        persistVerdict()
         return
       }
       st.emptyStreak += 1
@@ -567,7 +581,10 @@ export function createRelay({ fetchImpl, options = {}, state }) {
       // A8: honour the upstream's own Retry-After when present (e.g. 3600) instead of the fixed 2/60
       // guess, so the gateway does not retry an exhausted pool too early.
       if (raced.retryAfter) { const ra = Number(raced.retryAfter); if (Number.isFinite(ra) && ra > 0) apiError.retryAfter = ra }
-      if (raced.status === 404) { st.lastRefusal = { text: apiError.message, at: Date.now() }; persist() }
+      // R13-D1: this write lands BEFORE noteEmpty(), so a plain persist() here was the actual clobber:
+      // a stale `st` (loaded at request start) overwrote another isolate's live cooldown with 0, and the
+      // later noteEmpty then adopted nothing because the disk already read 0.
+      if (raced.status === 404) { st.lastRefusal = { text: apiError.message, at: Date.now() }; persistVerdict() }
       // 404 is the pool's stochastic "not this time" (and 5xx a transient), so another round is
       // the same thing the site does when the user presses send again — never a fabricated answer.
       const retriable = raced.status >= 500 || raced.status === 404
@@ -583,8 +600,8 @@ export function createRelay({ fetchImpl, options = {}, state }) {
         // R13-D3: production ticks were not cleared here, so dead→5xx→dead left the first tick alive
         // and the third one pushed count to 2 → spurious cooldown. Align with test-mode semantics.
         if (!state && !IS_TEST) clearTicks()
-        persist()
-      } else persist()
+        persistVerdict()
+      } else persistVerdict()
       return errorResponseOf(apiError)
     }
     if (!res) {

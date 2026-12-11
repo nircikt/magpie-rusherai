@@ -4,6 +4,13 @@ import { readFileSync, readdirSync, statSync } from "node:fs"
 import { join, dirname } from "node:path"
 import { fileURLToPath } from "node:url"
 
+// R13-D6: the behavioural probes below drive the REAL hooks, whose firebase layer caches sessions and
+// usage in os.tmpdir() — the SAME files live magpie isolates use. Under `node --test` the runner sets
+// NODE_TEST_CONTEXT, so tests are isolated; a plain `node scripts/check.mjs` did not, and the fake
+// probe credential was written into the production cache. Claim the same isolation flag BEFORE the
+// dynamic import below evaluates those modules.
+process.env.NODE_TEST_CONTEXT ??= "check-isolated"
+
 const root = join(dirname(fileURLToPath(import.meta.url)), "..")
 const pkg = JSON.parse(readFileSync(join(root, "package.json"), "utf8"))
 const problems = []
@@ -174,10 +181,17 @@ check(PROVIDER_NAME === "RusherAI", `PROVIDER_NAME 与显示名一致（${PROVID
   check(cardIds.length > 0 && cardIds.length <= 4 && cardIds.every((id) => /^[a-z0-9_-]{1,40}$/.test(id)), `cardActions ≤4 且 id 合规（${cardIds.join(",")}）`)
   // R13-D3: only scan the auth.checkin mapping layer in index.mjs (where outcome is mapped to the
   // host enum), NOT tools.mjs where internal tool outcomes (created/already) are valid but irrelevant.
-  // Use the host's actual six-value enum per contract.md §P4.
-  const checkinOutcomes = [...idxSrc.matchAll(/outcome:\s*"([a-z_]+)"/g)].map((m) => m[1])
+  // Use the host's actual six-value enum per contract.md §P4. The mapping is a TERNARY, so a regex
+  // anchored on `outcome: "literal"` only saw the two early-return literals and let the mapped branch
+  // (claimed/done/failed) go unchecked — collect every literal on each `outcome:` line instead.
+  const checkinBlock = idxSrc.slice(idxSrc.indexOf("async checkin("), idxSrc.indexOf("async action("))
+  const checkinOutcomes = [...checkinBlock.matchAll(/outcome:[^\n]*/g)]
+    .flatMap((m) => [...m[0].matchAll(/"([a-z_]+)"/g)].map((s) => s[1]))
   const HOST_CHECKIN_OUTCOMES = ["claimed","done","ineligible","inactive","captcha","failed"]
-  check(checkinOutcomes.length > 0 && checkinOutcomes.every((o) => HOST_CHECKIN_OUTCOMES.includes(o)), `checkin.outcome 只用宿主可判别枚举（${[...new Set(checkinOutcomes)].join(",")}）`)
+  check(checkinOutcomes.length >= 4 && checkinOutcomes.every((o) => HOST_CHECKIN_OUTCOMES.includes(o)), `checkin.outcome 只用宿主可判别枚举（${[...new Set(checkinOutcomes)].join(",")}）`)
+  // R13-D3b: the anonymous route must report inactive, never a fabricated claim (runtime, not text).
+  const anonCheckin = await hooksR6.auth.checkin(async () => ({ type: "api", key: "anonymous" }))
+  check(anonCheckin?.outcome === "inactive", `匿名 checkin 运行时 outcome=inactive（实际 ${anonCheckin?.outcome}）`)
   // R13-D4: verify every declared cardAction id has a handler in auth.action that does NOT return "未知".
   for (const cid of cardIds) {
     const actionResult = await hooks.auth.action(async () => null, "rusherai", { id: cid }).catch(() => ({ message: "THREW" }))

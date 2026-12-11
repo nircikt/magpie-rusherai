@@ -143,7 +143,7 @@ OpenAI 兼容：`/v1/chat/completions`（流式/非流式）。模型目录由�
 ## 七、开发
 
 ```bash
-node --test tests/*.test.mjs                                                        # 全量 156 用例（下方自检表）
+node --test tests/*.test.mjs                                                        # 全量 163 用例（下方自检表）
 node scripts/check.mjs                                                             # 交付自检
 ```
 
@@ -203,8 +203,15 @@ src/firebase-key.mjs 站点公开的 Firebase Web API key（唯一持有处）
 | **0.2.10 R7-5 200 后空回合冷却** | 200 头后纯 keepalive 三回合 | t1 超时→t2 建立冷却→t3 **429 零上游**（修复前 200 头即复位 streak，永不冷却、502/504 放大无界） |
 | **0.2.10 R7-7 挑战页假阳** | 200 text/html（CF 挑战） | **502**（修复前 HTML 被当助手正文假阳）；text/plain 仍正常取正文 |
 | **0.2.10 R7-9 邀请码防撞** | 所有候选码均属他人 | 重试上限后**失败关闭**、零 referralCodes 覆盖（修复前 upsert 覆盖他人 uid 丢奖励） |
-| 单元测试 | `node --test tests/*.test.mjs` | **156/156 通过**（含 R7-1..R7-9 + R8-1..R8-6 + R9-1..R9-3 + R10-1..R10-3 + R11/R12 回归） |
-| 交付自检 | `node scripts/check.mjs` | **258 项全部通过** |
+| **0.2.16 R13-1 并发冷却不被抹** | 生产磁盘路径，3 个并发死回合（1000/1500/2500 ms） | `cooling=true`、`cooldownUntil=now+5min`（修复前中间回合已回 429，最后一个陈旧快照把冷却写回 0 → `cooling=false`，重新打开网关 504 放大） |
+| **0.2.16 R13-2 中途错误释放上游** | 上游=内容帧+错误帧、流不关闭 + cancel spy | `cancelled=true`（修复前 `false`，生成器 `finally` 永不执行，socket 挂到 GC） |
+| **0.2.16 R13-3 5xx 打断连击** | 生产路径 `死→5xx→死` | `cooling=false`（修复前 tick 未清 → 误建冷却，与注入 state 语义分裂） |
+| **0.2.16 R13-4 finish_reason 透传** | 上游终帧 `finish_reason:"length"` | 流式/非流式均报 `length`、非流式 `truncated:true`（修复前两路都报 `stop`，截断答案伪装完整） |
+| **0.2.16 R13-6 展示截断告警** | ledger 11/20/21 行 | 均 `inviteesTruncated:true`（修复前 11~20 行隐藏 1~10 个邀请人却无告警）；10 行不告警 |
+| **0.2.16 R13-7/8 自检不再假绿** | 变异：非法 outcome `already` / 删掉 claim handler | `check.mjs exit=1` 并点名失败项（修复前两处变异都 `exit=0` 全绿） |
+| **0.2.16 R13-9 自检不污染缓存** | 跑 check 前后对比生产 session 文件 mtime | mtime **完全不变**（修复前假凭据被写进与活体 isolate 共用的 tmp 缓存） |
+| 单元测试 | `node --test tests/*.test.mjs` | **163/163 通过**（含 R7-1..R7-9 + R8-1..R8-6 + R9-1..R9-3 + R10-1..R10-3 + R11/R12/R13 回归） |
+| 交付自检 | `node scripts/check.mjs` | **全部通过**（约 270 项；计数随根目录文件数浮动，不是固定基线） |
 
 > 上游免费池排队延迟（404 p50 ~46 s）是服务器行为，插件无法压缩；插件的价值在于：① 50 s 硬预算**真正生效**（不再被吞信号的 fetch 拖到 90 s）；② 首个拒绝后 3 s 宽限提前退出（仅对真实上游状态启动，传输错误不误杀兄弟）；③ **落盘冷却缓存让第二回合之后的请求 0 s 应答**，并消除 504 触发的网关重试放大；④ 0.2.4 修复邀请流水对真实 API 静默全废（#224）、流式错误伪装成功，并把登录态 idToken 落盘缓存；⑤ 0.2.5 修复 redeem 换码/并发分叉错领（P1）、claim 本机并发双领、流式预读裸抛/无预算/丢 Retry-After/无信息首帧、usage 缓存落盘与 TTL 现取、idToken 401 失效回路、探测硬超时；⑥ 0.2.6 根治 claim 锁双领残留（原子 rename 抢占 + Firestore 50s 硬闸）、deadline 保留已落定真实拒绝、grace 仅对慢 404 启动、未知 action 拒绝落穿、查询失败不误报空、上游 Retry-After 透传；⑦ 0.2.7 补全额度卡片 4 按钮 + 签到自动领邀请 + reasoning_effort/web_search 映射 + invitedBy/奖励窗口，修 B1 缓存泄露按钮、C1 终局 token 误 kept、A1 写落别账号、B2 双闸串行超时、B7 过期窗旧值，冷却改 429 退避不 shelve、竞速上限 8、并发 3、Firebase 错误中文化；⑧ 0.2.8 第六轮自检（audit-r6 子代理 + 本人复核，宿主内嵌运行时源码逐行核对）：主额度窗去掉会被宿主强转 true 的 `aside` 字符串（P1，耗尽账号不再被踢出路由）、`auth.maxConcurrency` 与 manifest 对齐为 3（契约 auth 覆盖 manifest）、超时+新鲜拒绝改 429 退避不 shelve（与 D1 同口径）、usage 读 401 自愈重铸、withSession 硬闸真 abort 底层 fetch（不再孤儿持锁）、status 体检显示宿主当前账号、pingModel 200+error 信封不再假阳、authRefresh 拒绝拿邮箱当 refresh token；⑨ 0.2.9 装机后真实网关聊天实测暴露并修复 R6-6：慢池纯超时永不冷却致网关 504 重试无限放大——任何空回合都喂冷却 streak（PROBE 成功 ~4s，50s 静默即拒绝证据）、即时裁决改 `cooling` 单独触发（无拒绝记录引用静默证据），首个纯超时仍诚实 504、第二个空回合建立冷却、后续即时 429 零上游调用；⑩ 0.2.10 第七轮自检（audit-r7 子代理 + 本人复核）：取消语义根治（R7-1 用户取消不喂冷却、R7-2 sseEvents 先 reject 后 cancel 不再把取消吞成 EOF 伪装完整成功、R7-3 peek 超时归 504 与竞速/正文同口径）、R7-5 200 头后纯 silence 也喂冷却（streak 复位延后到确认真实正文，补 R6-6 缺口）、R7-4 快 502 不再掩盖已落地池级 404 证据、R7-6 grace 空串回退默认不静默关早退、R7-7 CF 挑战 HTML 不再被当助手正文（A1 假阳）、R7-8 上游 [DONE] 即终止不再拖到 idle 超时翻成功为失败、R7-9 邀请码写前查重防撞覆盖他人。
 

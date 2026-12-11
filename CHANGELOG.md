@@ -2,29 +2,69 @@
 
 ## 0.2.16
 
-R13 审计修复（3 个子智能体并行审计，13 条确证缺陷 + 3 条存疑提升为修复）：
+R13 审计（三个子智能体并行审计 relay / data / contract 三层 + 本人复核）：**11 条确证缺陷全部修复，3 条存疑按同类缺口提升为修复**。每条都有修复前复现与修复后对照。
 
-**relay 层（7 项）：**
-1. 并发空回合抹掉冷却：`noteEmpty` 生产分支 persist 前采纳磁盘 `cooldownUntil`，防止陈旧快照覆盖其他 isolate 建立的冷却（R12 tick 机制残留回归）
-2. 流式中途错误帧泄漏上游 socket：`start()` catch 补 `streamCtrl.abort()` + `events.return()`，与 cancel 路径对齐
-3. 5xx 不打断磁盘 tick 连击：生产路径 5xx 分支补 `clearTicks()`，统一测试/生产语义
-4. `finish_reason` 一律报 stop：流式与非流式均提取上游 `choices[0].finish_reason`，保留 length/content_filter 等真实值
-5. CREDIT/BROKE 正则补空格拼写限流文案：`rate limit exceeded`/`insufficient quota`/`exceeded your current quota` 等映射 429+Retry-After
-6. peek 跳过时缓存 usage：避免 usage-only 帧出现在首帧内容之前时被丢弃
-7. Request 对象/相对路径绕过路由守卫：路由分发同时处理 `input.url`/`input.method` 与相对路径
+### R13-1（P0）并发空回合抹掉刚建立的冷却——R12 tick 机制的残留同类竞态
+- R12 用原子 tick 文件修好了「空回合计数」竞态，但**冷却本身仍是整快照回写**：`st` 在请求开始时加载，请求结束时 `saveDiskState(st)` 整份写回。一个在冷却建立**之前**启动、**之后**结束的空回合，会把自己陈旧的 `cooldownUntil:0` 写回，抹掉别的 isolate 刚建立的冷却。
+- 真正的元凶不是 `noteEmpty`：404 分支在 `noteEmpty()` **之前**先 `persist()` 写 `lastRefusal`，那一步就把冷却清零了，随后 `noteEmpty` 读磁盘只看到 0，采纳不到任何东西。
+- 实测（生产磁盘路径，3 个并发死回合 1000/1500/2500 ms，`maxConcurrency=3` 正是插件配置）：修复前 `cooldownUntil=0, cooling=false`（中间那个回合明明返回了 429）；修复后 `cooldownUntil=<now+5min>, cooling=true`。顺序两次对照始终 `cooling=true`。
+- 修复：新增 `persistVerdict()`——写盘前采纳磁盘上仍然有效的 `cooldownUntil`（取 max）与更新的 `lastRefusal`；**所有非成功路径**（404 记录拒绝、5xx、其他错误、`noteEmpty`）一律走它。`noteContent` 与 200 头路径保留普通 `persist()`，因为「真实成功清冷却」是有意的。
 
-**数据层（3 项）：**
-8. 签到滚存 message 硬编码 50M：改用 `after.weeklyTokens` 反映站点真实额度
-9. 签到子项失败仍报 claimed：按契约任一子项失败 outcome 置 failed
-10. 窗口内签到文案把奖励算进周额度：用 `weeklyLeft` 替代 `available`
-11. balanceInfo 截断阈值与 slice 上限脱钩：`inviteesTruncated` 阈值从 >20 改为 >10 匹配 slice(0,10)
+### R13-2（P1）流式「内容后中途错误帧」泄漏上游 socket
+- 上游先吐内容帧再吐错误帧时，`emit()` 抛错进入 `start()` 的 catch，只 enqueue 错误事件 + close，**从不 `events.return()`**；`sseEvents` 生成器悬停在 yield，其 `finally`（`reader.cancel()`）永不执行，且 idle 计时器已在 yield 前清掉，无看门狗兜底。
+- 实测：内容+`[DONE]` 正常结束 `cancelled=true`；首帧错误（peek 路径）`cancelled=true`；**中途错误 `cancelled=false`**（等 1.2 s 仍挂起）。修复后中途错误路径 `cancelled=true`，新增回归用不关闭的上游流 + cancel spy 断言。
+- R12 修的是客户端 cancel 路径，漏了这条；两处现已对齐（`streamCtrl.abort()` + `events.return()`）。
 
-**契约/自检层（3 项）：**
-12. check.mjs outcome 枚举改宿主六值 + 只扫 index.mjs 映射层 + 运行时 cardAction handler 覆盖断言
-13. check.mjs 注入 NODE_TEST_CONTEXT 隔离生产共享 tmp 缓存
-14. README 文档漂移修复：/v1/models 说明、登录方式补第 4 种、版本头/自检计数更新
+### R13-3（P2）5xx 不打断磁盘 tick 连击（生产/测试语义分裂）
+- 注释明言「5xx 不是池关闭的证据」，测试模式靠 `st.emptyStreak=0` 实现；但生产连击由 tick 文件计数，5xx 分支没清 tick，于是「死→5xx→死」在��产路径**建立了冷却**（过度冷却），同样序列在注入 state 下不建立。
+- 实测（生产路径）：修复前 `dead→5xx→dead` → `cooling=true`；修复后 → `cooling=false`，与注��� state 语义一致。
 
-测试：156/156 pass；自检：~284 项全通过。
+### R13-4（P2）上游 `finish_reason:"length"` 被吞，一律报 `stop`
+- 翻译层只提取 content，从不读上游 `choices[0].finish_reason`；非流式的 `truncated` 只反映本端预算截断。模型因 token 上限截断时，插件把不完整答案报成完整答案。
+- 实测：上游终帧 `finish_reason:"length"` → 修复前流式/非流式都报 `"stop"`、`truncated:undefined`；修复后两路都报 `"length"`，非流式同时置 `truncated:true`。
+
+### R13-5（P2）签到滚存文案硬编码 50M，对站点真实额度谎报
+- R12 修好了**写入**（不再回写 `weeklyTokens`）与**卡片**（诚实显示 0），但滚存 **message** 仍用常量 `WEEKLY_TOKENS`：`weeklyTokens=10M` 的账户滚存后回「本周可用 50,000,000 tokens」，与同一返回对象里的 `profile.weeklyTokens=10M` 自相矛盾；`weeklyTokens=0`（被撤销）的账户同样被告知有 50M。
+- 修复：改用 `after.weeklyTokens`（已在手，零额外读）。实测 10M → 「本周可用 10,000,000」，0 → 「本周可用 0」。
+
+### R13-6（P2）`balanceInfo` 截断标记与展示上限脱钩
+- 卡片只展示 `slice(0,10)`，但 `inviteesTruncated` 阈值是 `>20`（R12 为区分「恰好 20」把查询 limit 提到 21 时留下的魔数）：ledger 有 11~20 条时隐藏 1~10 个邀请人却**不告警**，宿主认为列表完整。
+- 修复：阈值改 `>10`，与展示上限同源。R12 那条「恰好 20 → 不截断」的回归断言正是把这个脱钩钉死的共犯，已改写为按展示上限断言（10 → 无标记；11/20/21 → 标记为真），查询仍读 21 行以保证 `invites` 诚实。
+
+### R13-7（P2）`check.mjs` 的 checkin outcome 断言可被变异假绿
+- 允许表混入了 `created`/`already`（那是**工具**返回值的内部 outcome，不是宿主钩子枚举），且漏了宿主真实枚举里的 `ineligible`/`captcha`；正则 `outcome:\s*"..."` 只匹配字面量，而 `index.mjs` 的映射是**三元表达式**，`claimed/done/failed` 三个分支根本没被扫到。
+- 变异实测：把映射改成 emit `"already"`（宿主会改写成 failed 的非法值）→ 修复前 `check.mjs exit=0`；修复后 `exit=1` 且点名 `failed,inactive,claimed,already,done`。
+- 修复：允许表改宿主六枚举；只扫 `index.mjs` 的 `async checkin(` 块；按行收集**所有**字符串字面量（覆盖三元分支）；另加运行时断言（匿名 checkin 必须 `outcome==="inactive"`）。
+
+### R13-8（P2）`check.mjs` 的 cardActions 断言只看源码文本，死按钮变异假绿
+- 变异实测：删掉 `if (id === "claim") {...}` 整个 handler（卡片仍声明 claim → 点击落「未知卡片动作」死按钮）→ 修复前 `check.mjs exit=0`（同副本 `contract.test.mjs` 抓得到）；修复后 `exit=1` 且点名 `cardAction handler 覆盖 id=claim`。
+- 修复：对每个声明的 id 真实调用 `auth.action`，断言返回不是「未知卡片动作」。
+
+### R13-9（P3）`check.mjs` 自身污染生产共享缓存
+- `node --test` 会设 `NODE_TEST_CONTEXT`，测试因此走内存态；但 `node scripts/check.mjs` 不设，R6 的 usage 探针把假条目写进 `os.tmpdir()` 下与活体 magpie isolate **共用**的 session/usage 文件（整份读改写，并发时可能丢更新）。
+- 修复：在任何动态 import 之前 `process.env.NODE_TEST_CONTEXT ??= "check-isolated"`。实测：跑 check 前后生产 session 文件 mtime 完全不变。
+
+### R13-10（P3）签到子项失败仍报 `outcome:"claimed"`
+- 自动领邀请失败时错误被吞进 message，outcome 仍按 `rolledOver/claimed` 判定；宿主契约要求「任一子项失败一律 failed」（已领项重试命中幂等分支，无副作用，宿主当天还会重试）。修复后 `claimError` 存在即 `failed`，滚存结果与跳过原因仍完整保留在 message。
+
+### R13-11（P3）窗口内签到文案把邀请奖励算进周额度
+- `available` = 周剩余 + 奖励，措辞却是「周窗口内：剩余 X」。实测 used 12M + bonus 5M → 报「剩余 43,000,000」而周剩余其实是 38,000,000（与 R6-4 修的 display 分子混奖励同类，只是发生在工具文案）。修复：周窗口措辞用 `weeklyLeft`，奖励另述。
+
+### 提升为修复的 3 条存疑
+- **限流文案空格拼写**（R12 quota 修复的同类缺口）：`rate limit exceeded` / `rate limited` / `insufficient quota` / `You exceeded your current quota` 原来落到 502 且**无 Retry-After**，宿主当传输错误重试；现按 429 + Retry-After 退避（实测四种文案全部 429 且带 Retry-After + `x-magpie-sign-in: kept`）。
+- **usage 帧前置被丢弃**：peek 跳过「无正文无错误」的帧时把其中的真实 usage 一起丢了，末帧 usage 被估算覆盖。实测 usage 前置 → 修复前 `{1,3,4}`（估算），修复后 `{11,22,33}`（真实）。
+- **路由守卫被 Request/相对路径绕过**：`new URL(String(input))` 对 Request 对象得到 `"[object Request]"` 抛错，catch 放行旧的宽松行为，目录探针又变成真实聊天回合。实测 `Request GET /v1/models` 修复前 200 + 1 次上游调用；修复后 404 + **0 次上游调用**（字符串 URL 与相对路径同样 404）。
+
+### 文档订正
+- README §三：`/v1/models` 改为如实描述——目录由 `provider.models()` 注册表提供，relay 对非聊天请求回 404 `not_implemented`（R12 行为，文档漏改）。
+- README §二：登录方式补第 4 种「注册新账号」（代码与 §三 自述都是四种，§二 只列了三种）。
+- README §八：版本头从「0.2.7」改为「滚动维护，最新基线 0.2.16」；自检计数从过期的「258 项」改为当前值并注明**计数随根目录文件数浮动，不是固定基线**。
+
+### 测试与自检
+- 新增 7 个 R13 回归（空格限流文案、流式/非流式 `finish_reason:length`、中途错误释放上游 socket、usage 前置不丢、Request/相对路径路由、5xx 打断连击），并改写 R12 那条钉死展示脱钩的断言。总计 **163/163 通过**。
+- `node scripts/check.mjs`：**273 项全通过**（比 0.2.15 的 280 少，是把 4 条误放在 5 工具循环内、每条重复跑 5 次的断言移出循环——虚增的 16 项去掉，另加 4 项 cardAction 运行时覆盖 + 1 项匿名 checkin 运行时断言）。
+- 变异验证：两条假绿（非法 outcome、死按钮）现在都被 `check.mjs` 拦下（exit=1）。
+- 生产磁盘路径实测：3 并发死回合建立冷却、顺序两次建立冷却、`dead→5xx→dead` 不建立冷却。
 
 ## 0.2.15
 

@@ -741,3 +741,109 @@ test("a 200 envelope reporting quota exhaustion with SPACES maps to 429 + Retry-
   assert.equal(res3.status, 429)
   assert.equal(res3.headers.get("retry-after"), "2")
 })
+
+// ---- R13 regressions ------------------------------------------------------------------------
+
+test("space-spelled rate-limit / quota wording is a 429 with Retry-After, not a 502 retry (R13-S5)", async () => {
+  const init = chatInit({ model: "sol", messages: [{ role: "user", content: "hi" }] })
+  for (const msg of ["rate limit exceeded", "rate limited", "insufficient quota", "You exceeded your current quota"]) {
+    const fetchImpl = () => new Response(JSON.stringify({ error: msg }), { status: 200, headers: { "content-type": "application/json" } })
+    const relay = createRelay({ fetchImpl, state: freshState(), options: { race: 1, rounds: 1, grace: 0, deadline: 3000 } })
+    const res = await relay("https://x/v1/chat/completions", init)
+    assert.equal(res.status, 429, `${msg}: must back off, not be retried as a transport error`)
+    assert.ok(res.headers.get("retry-after"), `${msg}: carries Retry-After`)
+    assert.equal(res.headers.get("x-magpie-sign-in"), "kept")
+  }
+})
+
+test("the upstream's finish_reason:length survives the streaming translation (R13-D4)", async () => {
+  const frames = sse([
+    { choices: [{ delta: { content: "partial answer" } }] },
+    { choices: [{ delta: {}, finish_reason: "length" }] },
+    "[DONE]",
+  ])
+  const relay = createRelay({ fetchImpl: fakeFetch([sseRes(frames)]), state: freshState(), options: { race: 1, rounds: 1, deadline: 4000 } })
+  const res = await relay("https://x/v1/chat/completions", chatInit({ model: "sol", messages: [{ role: "user", content: "hi" }], stream: true }))
+  assert.equal(res.status, 200)
+  const text = await res.text()
+  const objs = text.split("\n\n").filter((l) => l.startsWith("data: ") && !l.includes("[DONE]")).map((l) => JSON.parse(l.slice(6)))
+  const final = objs.find((o) => o.choices?.[0]?.finish_reason)
+  assert.equal(final.choices[0].finish_reason, "length", "a model-truncated answer must not be reported as stop")
+})
+
+test("the upstream's finish_reason:length survives non-stream aggregation (R13-D4)", async () => {
+  const frames = sse([
+    { choices: [{ delta: { content: "partial answer" } }] },
+    { choices: [{ delta: {}, finish_reason: "length" }] },
+    "[DONE]",
+  ])
+  const relay = createRelay({ fetchImpl: fakeFetch([sseRes(frames)]), state: freshState(), options: { race: 1, rounds: 1, deadline: 4000 } })
+  const res = await relay("https://x/v1/chat/completions", chatInit({ model: "sol", messages: [{ role: "user", content: "hi" }], stream: false }))
+  const body = await res.json()
+  assert.equal(body.choices[0].finish_reason, "length")
+  assert.equal(body.truncated, true, "an upstream length cut is disclosed as truncated")
+})
+
+test("a mid-stream error frame releases the upstream socket instead of leaking it (R13-D2)", async () => {
+  let upstreamCancelled = false
+  const enc = new TextEncoder()
+  const upstream = new ReadableStream({
+    start(c) {
+      // Content first (so the 200 is already committed), then an error envelope. Deliberately NOT
+      // closed: only a real cancel() can release this body, exactly like a live upstream socket.
+      c.enqueue(enc.encode(sse([{ choices: [{ delta: { content: "half" } }] }, { error: "upstream blew up" }])))
+    },
+    cancel() { upstreamCancelled = true },
+  })
+  const fetchImpl = () => new Response(upstream, { status: 200, headers: { "content-type": "text/event-stream" } })
+  const relay = createRelay({ fetchImpl, state: freshState(), options: { race: 1, rounds: 1, deadline: 4000 } })
+  const res = await relay("https://x/v1/chat/completions", chatInit({ model: "sol", messages: [{ role: "user", content: "hi" }], stream: true }))
+  const text = await res.text()
+  assert.match(text, /upstream blew up/, "the real error reaches the client as an SSE error event")
+  assert.ok(!text.includes("[DONE]"), "an abnormal end must not look like a successful completion")
+  await new Promise((r) => setTimeout(r, 30))
+  assert.equal(upstreamCancelled, true, "the generator's finally must run so the reader is cancelled")
+})
+
+test("usage carried BEFORE the first content frame is not lost to the estimate (R13-S6)", async () => {
+  const frames = sse([
+    { usage: { prompt_tokens: 11, completion_tokens: 22, total_tokens: 33 } },
+    { choices: [{ delta: { content: "hi" } }] },
+    "[DONE]",
+  ])
+  const relay = createRelay({ fetchImpl: fakeFetch([sseRes(frames)]), state: freshState(), options: { race: 1, rounds: 1, deadline: 4000 } })
+  const res = await relay("https://x/v1/chat/completions", chatInit({ model: "sol", messages: [{ role: "user", content: "hi" }], stream: true }))
+  const text = await res.text()
+  const objs = text.split("\n\n").filter((l) => l.startsWith("data: ") && !l.includes("[DONE]")).map((l) => JSON.parse(l.slice(6)))
+  const withUsage = objs.find((o) => o.usage)
+  assert.deepEqual(withUsage.usage, { prompt_tokens: 11, completion_tokens: 22, total_tokens: 33 })
+})
+
+test("a Request object and a relative path are routed too, not turned into chat turns (R13-S7)", async () => {
+  const fetchImpl = fakeFetch([jsonRes({ content: "should never be reached" })])
+  const relay = createRelay({ fetchImpl, state: freshState(), options: { race: 1, rounds: 1, deadline: 3000 } })
+  const asRequest = await relay(new Request("https://x/v1/models", { method: "GET" }))
+  assert.equal(asRequest.status, 404)
+  assert.equal((await asRequest.json()).error.code, "not_implemented")
+  const relative = await relay("/v1/models", { method: "GET" })
+  assert.equal(relative.status, 404)
+  assert.equal(fetchImpl.calls.length, 0, "a directory probe must cost zero upstream calls")
+})
+
+test("a transient 5xx breaks the dead-turn streak instead of letting it span the gap (R13-D3)", async () => {
+  const state = freshState()
+  const init = chatInit({ model: "sol", messages: [{ role: "user", content: "hi" }] })
+  const opts = { race: 1, rounds: 1, grace: 0, deadline: 3000 }
+  const dead = () => new Response(JSON.stringify({ error: "This model is unavailable for free" }), { status: 404, headers: { "content-type": "application/json" } })
+  const boom = () => new Response(JSON.stringify({ error: "backend hiccup" }), { status: 503, headers: { "content-type": "application/json" } })
+  const r1 = createRelay({ fetchImpl: fakeFetch([dead]), state, options: opts })
+  await r1("https://x/v1/chat/completions", init)
+  assert.equal(state.emptyStreak, 1)
+  const r2 = createRelay({ fetchImpl: fakeFetch([boom]), state, options: opts })
+  await r2("https://x/v1/chat/completions", init)
+  assert.equal(state.emptyStreak, 0, "a 5xx is not evidence the pool is shut")
+  const r3 = createRelay({ fetchImpl: fakeFetch([dead]), state, options: opts })
+  const res3 = await r3("https://x/v1/chat/completions", init)
+  assert.equal(res3.status, 404, "dead→5xx→dead must NOT establish a cooldown")
+  assert.equal(state.cooldownUntil, 0)
+})

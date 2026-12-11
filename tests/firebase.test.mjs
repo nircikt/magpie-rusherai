@@ -116,9 +116,11 @@ test("balance exposes code, share url and invite list", async () => {
   rmSync(dir, { recursive: true, force: true })
 })
 
-test("balance does not claim hidden invitees when the ledger has EXACTLY 20 rows (R12)", async () => {
-  // With `limit: 20` and `length >= 20`, a ledger of exactly 20 was reported as truncated — a warning
-  // about invitees that did not exist. Reading 21 and flagging only when the 21st row exists is exact.
+test("balance flags inviteesTruncated against the DISPLAY cap, not the query cap (R12 query / R13 display)", async () => {
+  // R12 read 21 rows so a ledger of exactly 20 was not called "truncated" — but the card only SHOWS
+  // slice(0,10). With the flag keyed to >20, a ledger of 11..20 hid 1..10 invitees with NO warning.
+  // R13: the flag must track what the user can actually see (>10), while the query still reads 21 so
+  // `invites`/ledger size stays honest. The old `exactly 20 → false` assertion encoded the mismatch.
   const rows = (n) => Array.from({ length: n }, (_, i) => ({ document: { fields: toFirestore({ newUserUid: `u${i}`, newUserName: `U${i}`, createdAt: 1 }) } }))
   const balanceWith = async (count) => {
     const dir = accountDir()
@@ -138,7 +140,14 @@ test("balance does not claim hidden invitees when the ledger has EXACTLY 20 rows
     rmSync(dir, { recursive: true, force: true })
     return result
   }
-  assert.equal("inviteesTruncated" in (await balanceWith(20)), false, "exactly 20 is a COMPLETE read")
+  const ten = await balanceWith(10)
+  assert.equal("inviteesTruncated" in ten, false, "exactly the display cap shows everything")
+  assert.equal(ten.invitees.length, 10)
+  const eleven = await balanceWith(11)
+  assert.equal(eleven.inviteesTruncated, true, "the 11th invitee is hidden, so warn")
+  assert.equal(eleven.invitees.length, 10)
+  const twenty = await balanceWith(20)
+  assert.equal(twenty.inviteesTruncated, true, "20 rows hide 10 invitees behind a 10-row preview")
   assert.equal((await balanceWith(21)).inviteesTruncated, true, "a 21st row proves more exist")
 })
 
