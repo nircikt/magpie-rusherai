@@ -4,7 +4,7 @@
 
 全面自检（对照 dsh-plugin-dev 契约 + 4 路审计）后的延迟与正确性修复：
 
-- **测速延迟根治（P1）**：`raceUpstream` 此前在选出胜者后仍 `await Promise.all(全部)`，而宿主注入的 fetch ���**吞掉 AbortSignal**（陷阱 #91/#95）——被 abort 的兄弟请求不会 settle，导致 50 s 预算形同虚设、实际挂到内层 90 s。改为 `Promise.race([allDone, winner, deadline, grace])` **不再等待 Promise.all**，并把内层首字节超时按预算封顶（`min(TTFB, budget)`）。回归测试：`fetchImpl=()=>new Promise(()=>{})`（永久挂起）+ `deadline:800` → **<5 s 返回 504**（修复前挂 90 s）。
+- **测速延迟根治（P1）**：`raceUpstream` 此前在选出胜者后仍 `await Promise.all(全部)`，而宿主注入的 fetch 会**吞掉 AbortSignal**（陷阱 #91/#95）——被 abort 的兄弟请求不会 settle，导致 50 s 预算形同虚设、实际挂到内层 90 s。改为 `Promise.race([allDone, winner, deadline, grace])` **不再等待 Promise.all**，并把内层首字节超时按预算封顶（`min(TTFB, budget)`）。回归测试：`fetchImpl=()=>new Promise(()=>{})`（永久挂起）+ `deadline:800` → **<5 s 返回 504**（修复前挂 90 s）。
 - **提前退出宽限（grace，默认 3 s）**：首个真实拒绝到达后再等 3 s 看有没有 200，没有就立即 abort 其余在途请求并返回，不必等满 50 s。全 404 时排队中的兄弟请求被真正取消。
 - **冷却期即时应答**：进入 5 min 冷却且引用未过期时，直接返回缓存的 404（**0 s**），不再每回合烧请求；进入冷却即清零 emptyStreak，5xx 不再误累加空轮计数。
 - **冷却状态跨实例落盘（#11，延迟根治关键）**：网关**每请求新起插件 isolate/进程**，闭包计数每次归零，连 `globalThis` 也不跨 isolate 共享（实测第三回合仍重新竞速并 504，触发网关重试放大到 70 s）。改为把负缓存**落盘**（`os.tmpdir()` 下按 provider 键控的 JSON，原子 rename 写入，skill D4「跨实例负缓存落盘」），每请求新鲜读取，使本机所有 relay 实例共享一份判定；测试态（`NODE_TEST_CONTEXT`）改用进程内可重置 state，不碰真实文件。回归：两个独立 relay 实例，A 烧两空轮建立冷却，B（全新闭包）**0 请求**命中缓存。落盘后第三回合起 0 s 缓存应答，且超时也引用最近真实拒绝回 404（不再 504 触发网关重试）。
@@ -13,7 +13,7 @@
 - **账号保留（A6/BUG#136）**：所有非 401/非会话失效错误带 `x-magpie-sign-in: kept`，模型级 404、502/504、429 不再误标账号失效。
 - **429 文案分层（A3）**：额度/余额耗尽（402 或 insufficient/quota_exceeded/额度不足）携带「额度/余额/quota」词 + retry-after 60，让网关换号而非指数重试；纯限流保留 retry-after 2。
 - **工具契约修正（§P5）**：源码改用**短名** `status/models/checkin/balance/referral`（宿主自动加 `magpie-rusherai_` 前缀，此前写全名会双前缀）；`execute` 返回**普通对象**而非 `JSON.stringify` 字符串；`models` 加 `maxItems:1`、`referral.code` 加 `pattern` 校验。
-- **注册登录方式（G1）**：新增「��册新账号」method（站点开放注册、无需邮箱验证），复用 `signUpWithPassword`（此前是死代码）。
+- **注册登录方式（G1）**：新增「注册新账号」method（站点开放注册、无需邮箱验证），复用 `signUpWithPassword`（此前是死代码）。
 - **粘贴 token 补全邮箱（G3）**：`accounts:lookup` 把 uid 换成邮箱用于卡片显示；并 `ensureProfile` 初始化 Firestore 档案（G6）。
 - **usage 额度卡片**：60 s 成功 / 5 s 失败缓存、透传 `opts.signal`、读档前 `ensureProfile`、错误返回 `signIn:"kept"`。
 - **commit() 丢字段修复（#10）**：同一 write 同时带 fields 与 increment 时，展开为 update + transform 两条写，不再丢弃普通字段。

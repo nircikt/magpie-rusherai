@@ -71,7 +71,8 @@ try {
   // ---------- 3.5 runtime behaviour ----------
   const { createRelay } = await import(new URL("relay.mjs", new URL("src/", entryUrl)))
   const json = (obj, status = 200) => () => new Response(JSON.stringify(obj), { status, headers: { "content-type": "application/json" } })
-  const mk = (impl) => createRelay({ fetchImpl: impl })
+  // Inject a private state so the smoke tests never read/write the production disk cooldown cache.
+  const mk = (impl) => createRelay({ fetchImpl: impl, state: { emptyStreak: 0, cooldownUntil: 0, lastRefusal: null } })
 
   const r1 = await mk(async () => json({ content: "pong" })())("https://x/v1/chat/completions", { method: "POST", body: JSON.stringify({ model: "gpt-6-astra", messages: [{ role: "user", content: "hi" }], stream: false }) })
   const j1 = await r1.json()
