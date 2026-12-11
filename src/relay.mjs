@@ -123,14 +123,18 @@ export function extractUsage(obj) {
   const u = obj?.usage
   if (!u || typeof u !== "object") return null
   // R8-4 (O4): only finite numbers count. `Number("abc")` is NaN, and JSON.stringify turns NaN into
-  // null — a partly-broken usage object would then emit {"prompt_tokens":null} to the client. Treat a
-  // non-finite side as absent and fall back to the estimate when neither side is usable.
+  // null — a partly-broken usage object would then emit {"prompt_tokens":null} to the client.
+  // R9-3: a side that is missing/invalid (null) is NOT the same as a genuine 0. Returning null for
+  // `{prompt_tokens:0,completion_tokens:0}` would hide a real zero from the caller and force the
+  // estimate fallback. Keep both sides as numbers when at least one is genuinely present.
   const num = (v) => { const n = Number(v); return Number.isFinite(n) && n >= 0 ? n : null }
   const prompt = num(u.prompt_tokens ?? u.input_tokens)
   const completion = num(u.completion_tokens ?? u.output_tokens)
+  // Both sides absent/invalid → no usage info at all. A present usage object with any real number
+  // (even 0) is truthful data and must be returned as-is.
+  if (prompt === null && completion === null) return null
   const promptTokens = prompt ?? 0
   const completionTokens = completion ?? 0
-  if (!promptTokens && !completionTokens) return null
   return { prompt_tokens: promptTokens, completion_tokens: completionTokens, total_tokens: promptTokens + completionTokens }
 }
 

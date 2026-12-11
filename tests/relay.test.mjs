@@ -295,6 +295,19 @@ test("extractUsage only reports finite token counts", () => {
   assert.equal(extractUsage({ usage: {} }), null)
 })
 
+test("extractUsage keeps a genuine all-zero usage instead of dropping it (R9-3)", () => {
+  // A real `{prompt_tokens:0,completion_tokens:0}` is truthful data (cached/empty answer), NOT
+  // "no usage info" — returning null would hide it and force the estimate fallback.
+  assert.deepEqual(
+    extractUsage({ usage: { prompt_tokens: 0, completion_tokens: 0 } }),
+    { prompt_tokens: 0, completion_tokens: 0, total_tokens: 0 },
+  )
+  // A present-but-empty usage object is still "no usage info" (both sides absent/invalid).
+  assert.equal(extractUsage({ usage: { prompt_tokens: "abc", completion_tokens: null } }), null)
+  // One real side keeps the object truthful even when the other side is missing.
+  assert.deepEqual(extractUsage({ usage: { prompt_tokens: 5 } }), { prompt_tokens: 5, completion_tokens: 0, total_tokens: 5 })
+})
+
 test("empty upstream body becomes an explicit 502 instead of silent text", async () => {
   const fetchImpl = fakeFetch([jsonRes({ content: "" })])
   const relay = createRelay({ fetchImpl })

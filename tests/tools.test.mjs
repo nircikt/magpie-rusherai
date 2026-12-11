@@ -75,37 +75,61 @@ test("ensureProfile reuses a code already owned by this uid instead of regenerat
 
 // ---- R8 audit fixes --------------------------------------------------------------------------
 
-test("runQueryAll pages past the first 100 rows instead of saturating the claim ledger (R8-3)", async () => {
-  // 100 already-claimed rows on page 1, the 101st (unclaimed) on page 2 — the old limit:100 read saw
-  // only page 1, so `fresh` was empty forever and invite #101 was never credited.
-  const pages = [
-    { rows: Array.from({ length: 100 }, (_, i) => ({ _name: `p/referrals/r${i}`, newUserUid: `u${i}` })), continueToken: "tok-2" },
-    { rows: [{ _name: "p/referrals/r100", newUserUid: "u100" }], continueToken: null },
-  ]
-  let calls = 0
+test("runQueryAll pages past the first 100 rows via a startAfter document cursor (R8-3/R9-2)", async () => {
+  // Real firestore v1 protocol: the request has NO pageToken field and the response has NO
+  // continueToken field (R8-3's mock invented both → false green). Paging is structuredQuery
+  // startAfter with a document reference under an explicit __name__ ordering.
+  const full = "projects/aichat-1a829/databases/(default)/documents/"
+  const allRows = Array.from({ length: 101 }, (_, i) => ({ _name: `${full}referrals/r${String(i).padStart(3, "0")}`, newUserUid: `u${i}` }))
+  const cursors = []
   const fetchImpl = async (_url, init) => {
     const body = JSON.parse(init.body)
-    const page = pages[Math.min(calls, pages.length - 1)]
-    calls++
-    assert.ok(body.structuredQuery.orderBy?.length, "a stable order is required for a real cursor")
-    const out = page.rows.map((r) => ({ document: { name: r._name, fields: toFirestore({ newUserUid: r.newUserUid }) } }))
-    if (page.continueToken) out.push({ continueToken: page.continueToken })
+    assert.equal(body.pageToken, undefined, "pageToken is not a real RunQueryRequest field")
+    assert.equal(body.structuredQuery.orderBy[0].field.fieldPath, "__name__", "the cursor must anchor on __name__")
+    const startAfter = body.structuredQuery.startAfter?.[0]?.referenceValue
+    cursors.push(startAfter ?? null)
+    const startIdx = startAfter ? allRows.findIndex((r) => r._name === startAfter) + 1 : 0
+    const slice = allRows.slice(startIdx, startIdx + body.structuredQuery.limit)
+    const out = slice.map((r) => ({ document: { name: r._name, fields: toFirestore({ newUserUid: r.newUserUid }) } }))
     return new Response(JSON.stringify(out), { status: 200 })
   }
   const all = await runQueryAll({ collection: "referrals", field: "referrerUid", value: "host1", idToken: "t", fetchImpl })
-  assert.equal(calls, 2, "the second page must actually be fetched")
+  assert.deepEqual(cursors, [null, allRows[99]._name], "page 2 must resume after exactly the 100th document")
   assert.equal(all.length, 101, "every row across pages is returned")
   assert.ok(all.some((r) => r.newUserUid === "u100"), "the 101st invite is visible to the claim")
 })
 
-test("runQueryAll stops on a non-advancing or absent cursor instead of spinning (R8-3)", async () => {
-  let calls = 0
-  const fetchImpl = async () => {
-    calls++
-    return new Response(JSON.stringify([{ document: { name: "p/referrals/x", fields: toFirestore({ newUserUid: "x" }) }, continueToken: "same" }]), { status: 200 })
+test("runQueryAll's cursor never skips a row that arrives mid-scan (R9-2)", async () => {
+  // A row written between two pages: an offset pager skips it (offset counts from the start),
+  // a startAfter cursor still sees it because the next page resumes after the last-read document.
+  const full = "projects/aichat-1a829/databases/(default)/documents/"
+  let lateRow = null
+  const fetchImpl = async (_url, init) => {
+    const body = JSON.parse(init.body)
+    const startAfter = body.structuredQuery.startAfter?.[0]?.referenceValue
+    const rows = [{ _name: `${full}referrals/a`, newUserUid: "a" }]
+    if (!startAfter) lateRow = { _name: `${full}referrals/late`, newUserUid: "late" }
+    const ordered = [...rows.filter((r) => r._name !== "late"), ...(lateRow ? [lateRow] : [])].filter((r) => !startAfter || r._name > startAfter)
+    const slice = ordered.slice(0, body.structuredQuery.limit)
+    return new Response(JSON.stringify(slice.map((r) => ({ document: { name: r._name, fields: toFirestore({ newUserUid: r.newUserUid }) } }))), { status: 200 })
   }
   const all = await runQueryAll({ collection: "referrals", field: "referrerUid", value: "h", idToken: "t", fetchImpl, pageSize: 1 })
-  assert.ok(calls <= 3, `a repeating token must not loop forever (calls=${calls})`)
+  assert.ok(all.some((r) => r.newUserUid === "late"), "a row written between pages must not be skipped")
+})
+
+test("runQueryAll stops on a short page and de-dupes a repeating backend instead of spinning (R8-3/R9-2)", async () => {
+  let calls = 0
+  const fetchImpl = async (_url, init) => {
+    calls++
+    const body = JSON.parse(init.body)
+    assert.ok(Array.isArray(body.structuredQuery.orderBy), "the __name__ ordering must always be present")
+    // A pathological backend that keeps returning the SAME full page must not loop forever:
+    // de-dupe keeps seen.size flat, and the page cap bounds the calls.
+    const out = [{ document: { name: "projects/x/databases/(default)/documents/referrals/x", fields: toFirestore({ newUserUid: "x" }) } }]
+    return new Response(JSON.stringify(out), { status: 200 })
+  }
+  const all = await runQueryAll({ collection: "referrals", field: "referrerUid", value: "h", idToken: "t", fetchImpl, pageSize: 1 })
+  assert.ok(calls <= 12, `a repeating page must not loop forever (calls=${calls})`)
   assert.equal(all.length, 1, "de-duplicated across pages")
 })
 

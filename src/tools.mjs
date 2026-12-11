@@ -15,7 +15,7 @@ import {
   patchDoc, refreshSession, runQuery, runQueryAll, summarizeProfile, toFirestore,
 } from "./firebase.mjs"
 import { CHAT_ENDPOINT, MODEL_IDS, SITE_ORIGIN, WORKER_ORIGIN, isKnownModel } from "./provider.mjs"
-import { USER_AGENT } from "./relay.mjs"
+import { USER_AGENT, extractText } from "./relay.mjs"
 
 export const STORE_DIR = path.join(os.homedir(), ".config", "magpie")
 export const STORE_FILE = path.join(STORE_DIR, "rusherai-account.json")
@@ -160,11 +160,14 @@ export async function pingModel(model, { fetchImpl = fetch, signal, timeoutMs = 
     // R6-P3: a 200 carrying an error envelope (CF challenge / hidden business error) is NOT a success.
     // ok must reflect the envelope, else the availability probe reports a false positive.
     const hasError = Boolean(payload?.error)
-    // R8-5 (N6 family): a 200 with NO content is not a working model either — the site's success
+    // R8-5 / R9-1 (N6 family): a 200 with NO content is not a working model either — the site's success
     // frame always carries text. Counting an empty 200 as ok:true made the probe report a dead
-    // model as available. An unreadable (non-JSON) body keeps the old behaviour: res.ok decides.
+    // model as available. Use the SAME extractText shape list as the relay (choices/delta/message/
+    // content/text/response/output_text + array content) so any envelope the worker actually sends
+    // is judged by its real payload, not by a hand-rolled two-key check that could false-negative a
+    // legitimate choices-shaped reply. An unreadable (non-JSON) body keeps the old behaviour: res.ok decides.
     const bodyIsJson = !("raw" in payload)
-    const hasContent = !bodyIsJson || Boolean(String(payload?.content ?? payload?.text ?? "").trim())
+    const hasContent = !bodyIsJson || Boolean(extractText(payload).trim())
     const ok = res.ok && !hasError && hasContent
     return {
       model,

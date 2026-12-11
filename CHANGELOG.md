@@ -1,5 +1,24 @@
 # Changelog
 
+## 0.2.12
+
+### R9-1（P1）pingModel 判正文改走 relay 统一形状，消除假阴
+- `pingModel` 的空正文判定原只认 `payload.content`/`payload.text` 两个硬编码键；relay 的 `extractText` 支持 9 种信封形状（choices/delta/message/text/response/output_text/数组 content）。worker 若以 OpenAI 兼容 `choices` 形状回成功帧，旧判定会把真成功判为 `ok:false`，`rusherai_models` 误报模型不可用。
+- 修复：`src/tools.mjs` 导入 `extractText`，`hasContent = !bodyIsJson || Boolean(extractText(payload).trim())`，与 relay 判定口径完全一致；R8-5 的空正文 not-ok 语义不变。
+
+### R9-2（P2）invitation 分页改 startAfter 文档游标，并发写入不再跳行
+- R8-3 的分页用了**协议中不存在**的字段：请求体顶层 `pageToken`、响应 `continueToken`（firestore v1 `RunQueryRequest`/`RunQueryResponse` 均无此字段）——生产上永远只读第一页，百条饱和实际未修复，且 mock 测试假绿。
+- 先改为 `structuredQuery.offset`（协议合法），但 offset 在两次请求间有并发写入时会跳过新增行。最终方案：显式 `orderBy __name__ ASC`（`__name__` 自带隐式索引，无需复合索引，对既有调用方安全）+ `startAfter [{referenceValue}]` 文档游标分页，游标只前进、不重数，并发写入不跳行。
+- `runQuery` 增加 `cursorAfter` 参数；`runQueryAll` 以批次末条文档名作为下一页游标，去重 Map 保留作兜底；12 页/1000 行上限不变。
+
+### R9-3（P2）extractUsage 区分「字段缺失」与「值为 0」
+- 旧逻辑 `if (!promptTokens && !completionTokens) return null` 把真实 `usage:{prompt_tokens:0,completion_tokens:0}`（缓存/空回答）当成无 usage，降级为 estimateUsage 估算值，丢失真实数据。
+- 修复：仅当两侧**都缺失/非法**时返回 null；usage 对象存在且至少一侧为真实数字（含 0）时如实返回。
+
+### 测试与自检
+- 新增 3 个回归测试（R9-1 全形状 ping 判定、R9-2 游标翻页/并发不跳行/重复页不空转、R9-3 全零 usage 保留），总计 **127/127**。
+- `scripts/check.mjs` **258** 项全过；FFFD 扫描 0 命中。
+
 ## 0.2.11
 
 ### R8-1（P2）未知 used 不再编造 0，主路由窗遵守「绝不填 0」铁律

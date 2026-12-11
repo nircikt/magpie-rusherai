@@ -301,20 +301,26 @@ export async function commit({ writes, idToken, fetchImpl = fetch, signal }) {
   return payload
 }
 
-export async function runQuery({ collection, field, op = "EQUAL", value, limit = 50, idToken, fetchImpl = fetch, signal, pageToken }) {
+export async function runQuery({ collection, field, op = "EQUAL", value, limit = 50, cursorAfter = null, idToken, fetchImpl = fetch, signal }) {
+  const structuredQuery = {
+    from: [{ collectionId: collection }],
+    where: { fieldFilter: { field: { fieldPath: field }, op, value: toFirestore({ v: value }).v } },
+    // R9-2: explicit __name__ ordering is the cursor's anchor. `__name__` carries the built-in
+    // document-name index, so this needs NO composite index and is safe for every existing caller.
+    orderBy: [{ field: { fieldPath: "__name__" }, direction: "ASCENDING" }],
+    limit,
+  }
+  // R9-2: continuation via the protocol-legal structuredQuery.startAfter cursor (a document
+  // reference for a __name__ ordering). R8-3 had invented a top-level `pageToken` request field
+  // and a `continueToken` response field — NEITHER exists in firestore v1 RunQueryRequest /
+  // RunQueryResponse, so production always read page 1 only and the mock tests were false-green.
+  // A cursor is also stable under concurrent writes: offset paging can skip a row that arrives
+  // between two pages, a startAfter cursor never does.
+  if (cursorAfter) structuredQuery.startAfter = [{ referenceValue: cursorAfter }]
   const res = await fetchImpl(`${FIRESTORE}:runQuery`, {
     method: "POST",
     headers: { authorization: `Bearer ${idToken}`, "content-type": "application/json" },
-    body: JSON.stringify({
-      structuredQuery: {
-        from: [{ collectionId: collection }],
-        where: { fieldFilter: { field: { fieldPath: field }, op, value: toFirestore({ v: value }).v } },
-        orderBy: [{ field: { fieldPath: "__name__" }, direction: "ASCENDING" }],
-        limit,
-      },
-      // R8-3: continuation cursor. Without it a >limit ledger could never be read past page 1.
-      ...(pageToken ? { pageToken } : {}),
-    }), signal,
+    body: JSON.stringify({ structuredQuery }), signal,
   })
   const text = await res.text().catch(() => "")
   // Firestore REST :runQuery is a server-streaming RPC transcoded to a JSON ARRAY of
@@ -330,28 +336,26 @@ export async function runQuery({ collection, field, op = "EQUAL", value, limit =
     try { rows = text.split("\n").filter(Boolean).map((l) => JSON.parse(l)) } catch { rows = [] }
   }
   if (!res.ok) throw firebaseError(res.status, rows[0] ?? { message: text })
-  const docs = rows.filter((l) => l && l.document).map((l) => fromFirestore(l.document))
-  // The continuation token rides on the LAST RunQueryResponse that has one.
-  const next = rows.reduce((tok, l) => (l && typeof l.continueToken === "string" && l.continueToken ? l.continueToken : tok), null)
-  return Object.assign(docs, { nextPageToken: next })
+  return rows.filter((l) => l && l.document).map((l) => fromFirestore(l.document))
 }
 
-// R8-3 (O11 / Q6): page through the whole ledger. A single limit:100 read permanently saturated
-// after 100 invites: `fresh` went empty forever and the claim reported "every row already claimed"
-// while invite #101+ was silently never credited. Bounded (MAX_PAGES) so a broken cursor can't spin,
-// and the token is only followed when it actually advances.
+// R8-3 / R9-2 (O11 / Q6): page through the whole ledger with a startAfter document cursor. A single
+// limit:100 read permanently saturated after 100 invites: `fresh` went empty forever and the claim
+// reported "every row already claimed" while invite #101+ was silently never credited. Bounded by
+// maxPages/maxRows so a pathological backend can never spin; de-dup by document name is a final
+// guard against a ledger that shifts under the reader.
 export async function runQueryAll({ collection, field, op = "EQUAL", value, pageSize = 100, maxRows = 1000, idToken, fetchImpl = fetch, signal }) {
   const seen = new Map()
-  let pageToken
+  let cursorAfter = null
   for (let page = 0; page < 12; page++) {
-    const batch = await runQuery({ collection, field, op, value, limit: pageSize, idToken, fetchImpl, signal, pageToken })
+    const batch = await runQuery({ collection, field, op, value, limit: pageSize, cursorAfter, idToken, fetchImpl, signal })
     for (const doc of batch) {
       const key = doc?._name ?? doc?.id ?? doc?.uid ?? doc?.newUserUid ?? JSON.stringify(doc)
       if (!seen.has(key)) seen.set(key, doc)
     }
-    const next = batch.nextPageToken
-    if (!next || next === pageToken || batch.length < pageSize || seen.size >= maxRows) break
-    pageToken = next
+    if (batch.length < pageSize || seen.size >= maxRows) break
+    cursorAfter = batch[batch.length - 1]?._name ?? null
+    if (!cursorAfter) break
   }
   return [...seen.values()]
 }

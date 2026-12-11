@@ -521,6 +521,28 @@ test("pingModel treats a 200 error envelope as NOT ok — no false-positive avai
   assert.equal((await pingModel("sol", { fetchImpl: okFetch, timeoutMs: 1000 })).ok, true, "a genuine 200 content answer is ok")
 })
 
+test("pingModel judges content through the relay's full envelope shapes, not two hard-coded keys (R9-1)", async () => {
+  // The hand-rolled `payload.content ?? payload.text` check false-negatived any OpenAI-ish
+  // choices-shaped success frame. All of these are real envelopes extractText already supports.
+  const shapes = [
+    { choices: [{ message: { content: "pong" } }] },
+    { choices: [{ delta: { content: "pong" } }] },
+    { text: "pong" },
+    { response: "pong" },
+    { output_text: "pong" },
+    { content: [{ type: "text", text: "pong" }] },
+  ]
+  for (const body of shapes) {
+    const fetchImpl = async () => new Response(JSON.stringify(body), { status: 200, headers: { "content-type": "application/json" } })
+    const r = await pingModel("sol", { fetchImpl, timeoutMs: 1000 })
+    assert.equal(r.ok, true, `a 200 with ${JSON.stringify(body).slice(0, 60)} must be judged by its real payload, not false-negatived`)
+  }
+  // And a choices-shaped EMPTY answer is still not ok (R8-5 stays enforced).
+  const emptyFetch = async () => new Response(JSON.stringify({ choices: [{ message: { content: "" } }] }), { status: 200, headers: { "content-type": "application/json" } })
+  const r2 = await pingModel("sol", { fetchImpl: emptyFetch, timeoutMs: 1000 })
+  assert.equal(r2.ok, false, "an empty choices-shaped 200 must still report not-ok")
+})
+
 test("statusInfo honours the host account, not the stored last-login; anonymous host shows none (R6-P3)", async () => {
   const dir = accountDir() // store: t@example.com / REFRESH-TOKEN-VALUE
   const fetchImpl = fakeFirestore({ profile: baseProfile() })
