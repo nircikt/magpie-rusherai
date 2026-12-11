@@ -21,6 +21,7 @@ const IDLE_TIMEOUT_MS = 120_000    // max gap between two real data frames
 const RETRY_DELAY_MS = 600
 const RACE_WIDTH = 3               // identical requests per round
 const RACE_ROUNDS = 2              // rounds before reporting the refusal
+const COOLDOWN_MS = 5 * 60_000     // after two empty turns: one request per round, fail fast
 
 export const USER_AGENT =
   "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/158.0.0.0 Safari/537.36"
@@ -247,6 +248,11 @@ async function* sseEvents(res, signal) {
 }
 
 export function createRelay({ fetchImpl, options = {} }) {
+  // Closed-pool memory: when two turns in a row lose every race, the pool is not "unlucky",
+  // it is shut, and racing six requests for 90 s per turn is worse than failing in ~45 s.
+  // The cooldown keeps one request per round for a few minutes, then racing resumes.
+  let emptyStreak = 0
+  let cooldownUntil = 0
   return async function relay(input, init) {
     const req = parseRequestBody(init?.body)
     const model = isKnownModel(req.model) ? req.model : DEFAULT_MODEL
@@ -258,8 +264,9 @@ export function createRelay({ fetchImpl, options = {} }) {
       systemPrefix: typeof options.systemPrefix === "string" ? options.systemPrefix : "",
     })
 
-    const raceWidth = Math.min(4, Math.max(1, Number(options.race) || RACE_WIDTH))
-    const raceRounds = Math.min(3, Math.max(1, Number(options.rounds) || RACE_ROUNDS))
+    const cooling = Date.now() < cooldownUntil
+    const raceWidth = cooling ? 1 : Math.min(4, Math.max(1, Number(options.race) || RACE_WIDTH))
+    const raceRounds = cooling ? 1 : Math.min(3, Math.max(1, Number(options.rounds) || RACE_ROUNDS))
     let res
     let lastError
     for (let round = 1; round <= raceRounds; round++) {
@@ -272,7 +279,7 @@ export function createRelay({ fetchImpl, options = {} }) {
         await new Promise((r) => setTimeout(r, RETRY_DELAY_MS))
         continue
       }
-      if (raced.res) { res = raced.res; break }
+      if (raced.res) { res = raced.res; emptyStreak = 0; cooldownUntil = 0; break }
       let payload
       try { payload = JSON.parse(raced.text) } catch { payload = { error: raced.text } }
       const apiError = asApiError(raced.status, payload)
@@ -283,6 +290,10 @@ export function createRelay({ fetchImpl, options = {} }) {
       if (retriable && round < raceRounds && !init?.signal?.aborted) {
         await new Promise((r) => setTimeout(r, RETRY_DELAY_MS))
         continue
+      }
+      if (raced.status === 404 && !cooling) {
+        emptyStreak += 1
+        if (emptyStreak >= 2) cooldownUntil = Date.now() + COOLDOWN_MS
       }
       return errorResponseOf(apiError)
     }

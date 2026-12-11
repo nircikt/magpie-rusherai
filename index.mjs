@@ -30,6 +30,10 @@ export const RusherAIPlugin = async (ctx = {}, options = {}) => {
     thinking: options?.thinking === true,
     deepSearch: options?.deepSearch === true,
     systemPrefix: typeof options?.systemPrefix === "string" ? options.systemPrefix : "",
+    // The free pool answers 404 ~97% of the time per request, so a small identical batch is
+    // the only practical way to get an answer; 1 disables the race, 4 is the cap.
+    race: Number(options?.race) || undefined,
+    rounds: Number(options?.rounds) || undefined,
   }
   const relay = createRelay({ fetchImpl, options: relayOptions })
   const toolCtx = (extra = {}) => ({ fetchImpl, directory: ctx?.directory ?? "", ...extra })

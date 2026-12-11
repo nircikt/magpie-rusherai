@@ -134,6 +134,19 @@ test("an error envelope inside a 200 SSE stream is reported, not swallowed", asy
   assert.match(text, /quota exhausted/)
 })
 
+test("a shut pool cools down: two empty turns, then one request per turn", async () => {
+  let calls = 0
+  const fetchImpl = async () => { calls++; return jsonRes({ error: "This model is unavailable for free. use this slug instead: a/b" }, 404)() }
+  const relay = createRelay({ fetchImpl })
+  const init = chatInit({ model: "gpt-6-astra", messages: [{ role: "user", content: "hi" }] })
+  assert.equal((await relay("https://x/v1/chat/completions", init)).status, 404)
+  assert.equal(calls, 6)
+  assert.equal((await relay("https://x/v1/chat/completions", init)).status, 404)
+  assert.equal(calls, 12)
+  assert.equal((await relay("https://x/v1/chat/completions", init)).status, 404)
+  assert.equal(calls, 13)   // cooling: one request, no race, fast fail
+})
+
 test("extractText understands the dialects the worker may answer in", () => {
   assert.equal(extractText({ choices: [{ delta: { content: "a" } }] }), "a")
   assert.equal(extractText({ choices: [{ message: { content: "b" } }] }), "b")
