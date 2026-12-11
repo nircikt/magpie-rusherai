@@ -15,7 +15,7 @@
 // bytes reached the client (that would duplicate an answer), and no answer is ever invented.
 import { asApiError, errorResponseOf, ApiError } from "./errors.mjs"
 import { CHAT_ENDPOINT, DEFAULT_MODEL, isKnownModel, SITE_ORIGIN, WORKER_ORIGIN } from "./provider.mjs"
-import { readFileSync, writeFileSync, renameSync } from "node:fs"
+import { readFileSync, writeFileSync, renameSync, readdirSync, unlinkSync, mkdirSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 
@@ -394,6 +394,37 @@ function saveDiskState(st) {
   } catch { /* a failed hint write must never break the request */ }
 }
 
+// R12: the empty-turn COUNT cannot live in that snapshot. Two gateway isolates that both lose their
+// races read the same `emptyStreak`, and whichever writes second erases the other's increment — measured:
+// two CONCURRENT dead turns left `emptyStreak=1` while two sequential ones established the cooldown, so
+// the cooldown needed twice as many dead turns exactly when the pool was being hammered concurrently.
+// A per-turn file is atomic by construction (O_CREAT|O_EXCL, unique name): no read-modify-write exists
+// to lose. Ticks older than the refusal window are pruned on every count.
+const TICK_DIR = join(tmpdir(), "magpie-rusherai-relay-ticks.v1")
+const TICK_TTL_MS = REFUSAL_TTL_MS
+function countTicks() {
+  let n = 0
+  const now = Date.now()
+  let names = []
+  try { names = readdirSync(TICK_DIR) } catch { return 0 }
+  for (const f of names) {
+    const m = /^tick-(\d+)-/.exec(f)
+    const at = m ? Number(m[1]) : 0
+    if (!at || now - at > TICK_TTL_MS) { try { unlinkSync(join(TICK_DIR, f)) } catch { /* raced */ } ; continue }
+    n += 1
+  }
+  return n
+}
+function addTick() {
+  try {
+    mkdirSync(TICK_DIR, { recursive: true })
+    writeFileSync(join(TICK_DIR, `tick-${Date.now()}-${process.pid}-${Math.random().toString(36).slice(2, 8)}`), "")
+  } catch { /* counting must never break the request */ }
+}
+function clearTicks() {
+  try { for (const f of readdirSync(TICK_DIR)) { try { unlinkSync(join(TICK_DIR, f)) } catch { /* raced */ } } } catch { /* none */ }
+}
+
 // The chat endpoint is anonymous, so an upstream 401 here is never a credential failure (only a CF
 // challenge / worker auth change). Normalize it to 502 so the host keeps the account signed in — a
 // permanent refresh token must not be shelved by a chat-side 401. Firestore 401s in the tools layer
@@ -408,6 +439,20 @@ export function createRelay({ fetchImpl, options = {}, state }) {
   // it is shut, and racing six requests for 90 s per turn is worse than failing in ~45 s.
   // The cooldown keeps one request per round for a few minutes, then racing resumes.
   return async function relay(input, init) {
+    // R12: the host hands loader.fetch the FULL request URL, so route it. This used to POST a chat
+    // completion for ANY input: a `GET /v1/models` (or any non-chat probe) became a real chat turn —
+    // three upstream races and up to 50 s of budget — and answered with a chat.completion body.
+    // Only /chat/completions is served here; the model directory comes from provider.models().
+    try {
+      const reqUrl = new URL(String(input ?? ""))
+      const method = String(init?.method ?? "POST").toUpperCase()
+      const path = reqUrl.pathname.replace(/\/+$/, "")
+      if (method === "GET" || method === "HEAD" || path.endsWith("/models")) {
+        return new Response(JSON.stringify({
+          error: { message: "RusherAI 插件只提供 /chat/completions（模型目录由宿主注册表提供）", type: "api_error", code: "not_implemented", status: 404 },
+        }), { status: 404, headers: { "content-type": "application/json", "x-magpie-sign-in": "kept" } })
+      }
+    } catch { /* a non-URL input keeps the old permissive behaviour */ }
     // Load fresh per request so this isolate sees verdicts written by other isolates.
     const st = state ?? (IS_TEST ? testState : loadDiskState())
     const persist = () => { if (!state && !IS_TEST) saveDiskState(st) }
@@ -464,8 +509,34 @@ export function createRelay({ fetchImpl, options = {}, state }) {
     // "200-then-silence" shape). Reset the streak only when real content is confirmed (noteContent) and
     // feed it on a 200-then-empty turn (noteEmpty); clearing cooldown on the header lets a recovering
     // pool resume immediately.
-    const noteContent = () => { if (st.emptyStreak !== 0 || st.cooldownUntil !== 0) { st.emptyStreak = 0; st.cooldownUntil = 0; persist() } }
-    const noteEmpty = () => { if (!cooling) { st.emptyStreak += 1; if (st.emptyStreak >= 2) { st.cooldownUntil = Date.now() + COOLDOWN_MS; st.emptyStreak = 0 }; persist() } }
+    const noteContent = () => {
+      // R12: real content also clears the on-disk dead-turn ticks, else a single success followed by one
+      // dead turn would already count 2 and shut the pool.
+      if (!state && !IS_TEST) clearTicks()
+      if (st.emptyStreak !== 0 || st.cooldownUntil !== 0) { st.emptyStreak = 0; st.cooldownUntil = 0; persist() }
+    }
+    // R12: count an empty turn against a FRESH disk read. The streak used to be a whole-snapshot
+    // overwrite of state loaded at request START, so two gateway isolates that both lost their races
+    // read `emptyStreak:0`, both wrote `1`, and one increment vanished — the cooldown then needed twice
+    // as many dead turns (measured: 2 concurrent turns → streak 1; 2 sequential → cooldown). Reading at
+    // the moment of the increment shrinks the race window from the whole 14–46 s request to microseconds.
+    const noteEmpty = () => {
+      if (cooling) return
+      if (!state && !IS_TEST) {
+        // Production: one atomic tick per dead turn, then decide from the count (see TICK_DIR above).
+        addTick()
+        const streak = countTicks()
+        const disk = loadDiskState()
+        if (!st.lastRefusal && disk.lastRefusal) st.lastRefusal = disk.lastRefusal
+        if (streak >= 2) { st.cooldownUntil = Date.now() + COOLDOWN_MS; clearTicks(); st.emptyStreak = 0 }
+        else st.emptyStreak = streak
+        persist()
+        return
+      }
+      st.emptyStreak += 1
+      if (st.emptyStreak >= 2) { st.cooldownUntil = Date.now() + COOLDOWN_MS; st.emptyStreak = 0 }
+      persist()
+    }
     let res
     for (let round = 1; round <= raceRounds; round++) {
       const remaining = deadlineAt - Date.now()
@@ -499,13 +570,12 @@ export function createRelay({ fetchImpl, options = {}, state }) {
         continue
       }
       if (raced.status === 404 && !cooling) {
-        st.emptyStreak += 1
-        if (st.emptyStreak >= 2) { st.cooldownUntil = Date.now() + COOLDOWN_MS; st.emptyStreak = 0 }
+        noteEmpty()
       } else if (raced.status >= 500) {
         // A transient server error is not evidence the pool is shut; don't let it feed the streak.
         st.emptyStreak = 0
-      }
-      persist()
+        persist()
+      } else persist()
       return errorResponseOf(apiError)
     }
     if (!res) {
@@ -523,11 +593,7 @@ export function createRelay({ fetchImpl, options = {}, state }) {
       // cools down and the gateway's 504 retry amplification runs unbounded (live-exposed: 130 s with
       // no verdict). The FIRST pure timeout still answers an honest 504 (streak 1, nothing to quote);
       // the second consecutive empty turn establishes cooldown and every later turn is the instant 429.
-      if (!cooling) {
-        st.emptyStreak += 1
-        if (st.emptyStreak >= 2) { st.cooldownUntil = Date.now() + COOLDOWN_MS; st.emptyStreak = 0 }
-        persist()
-      }
+      if (!cooling) noteEmpty()
       const seconds = Math.round(budgetMs / 1000)
       const message = fresh
         ? `RusherAI: ${seconds} s 内上游没有应答（免费池会排队）。最近一次真实拒绝（${new Date(st.lastRefusal.at).toISOString()}）：${st.lastRefusal.text}`
@@ -598,6 +664,11 @@ export function createRelay({ fetchImpl, options = {}, state }) {
         if (contentType.includes("text/plain")) {
           payload = { content: text }
         } else {
+          // R12: a challenge/error page is an EMPTY TURN for cooldown purposes. It used to return here
+          // without noteEmpty(), so a worker that kept answering 200+text/html burned the full 50 s
+          // budget every turn and never cooled down (the R6-6/R7-5 rule: every empty turn feeds the
+          // streak — the 200-then-reset path already did).
+          noteEmpty()
           return errorResponseOf(new ApiError(502, "upstream_error", `上游返回非 JSON 正文（${contentType || "未知类型"}），疑似挑战页/错误页`))
         }
       }
@@ -649,6 +720,12 @@ export function createRelay({ fetchImpl, options = {}, state }) {
       // via EOF (parity with the JSON body path; the catch above handles the throwing case).
       if (init?.signal?.aborted) throw init.signal.reason ?? new Error("aborted")
       if (errRes) return errRes
+      // R12: a body-budget cut is a TIMEOUT, not a transport failure. `truncated` is already set by the
+      // budget timer or an upstream reset above; the old code collapsed both into a 502 "上游流为空",
+      // while the STREAMING path reported the identical condition as 504 upstream_timeout (O16 parity).
+      // Non-stream callers (tools, probes) were told "the stream was empty" — a wrong class AND a wrong
+      // diagnosis — and the host retried it as a transport error instead of backing off.
+      if (!content && truncated) { noteEmpty(); return errorResponseOf(new ApiError(504, CODES_TIMEOUT, "上游流正文读取超时（预算耗尽）")) }
       if (!content) { noteEmpty(); return errorResponseOf(new ApiError(502, "upstream_error", "上游流为空")) } // R7-5
       noteContent() // R7-5
       return openAiJson({ id, model, content, usage: usage ?? estimateUsage(upstreamBody.messages, content), created, finishReason: truncated ? "length" : "stop", truncated })
@@ -662,7 +739,15 @@ export function createRelay({ fetchImpl, options = {}, state }) {
     // 120 s idle watchdog and outlive the host probe window. Frames carrying neither text nor error
     // (role-only / usage-only) are skipped (P2-4) so a later error/empty stream keeps its real status.
     const peekCtrl = new AbortController()
-    const peekSignal = init?.signal ? AbortSignal.any([init.signal, peekCtrl.signal]) : peekCtrl.signal
+    // R12: a SECOND controller the consumer can trip. `sseEvents` owns the upstream body's reader, so
+    // `res.body.cancel()` from the Response's cancel() throws "Cannot cancel a locked stream" (swallowed)
+    // and `events.return()` cannot preempt a pending `reader.read()` — the upstream socket then stayed
+    // open until the 120 s idle watchdog even though the client hung up immediately (measured 120009 ms).
+    // Tripping this signal rejects the generator's own abort race, so its `finally` releases the reader.
+    const streamCtrl = new AbortController()
+    const peekSignal = init?.signal
+      ? AbortSignal.any([init.signal, peekCtrl.signal, streamCtrl.signal])
+      : AbortSignal.any([peekCtrl.signal, streamCtrl.signal])
     const events = sseEvents(res, peekSignal)
     const peekBudget = Math.min(Math.max(1_000, deadlineAt - Date.now()), 10_000)
     let peekTimedOut = false
@@ -756,7 +841,10 @@ export function createRelay({ fetchImpl, options = {}, state }) {
           try { controller.close() } catch { /* ignore */ }
         }
       },
-      cancel() { events.return?.().catch?.(() => {}); res.body?.cancel?.().catch?.(() => {}) },
+      // R12: trip the stream controller FIRST so a pending read() rejects and the generator's finally
+      // releases the upstream socket immediately; `res.body.cancel()` stays for the (already unlocked)
+      // error paths.
+      cancel() { try { streamCtrl.abort(new Error("client cancelled")) } catch { /* already aborted */ } events.return?.().catch?.(() => {}); res.body?.cancel?.().catch?.(() => {}) },
     })
     noteContent() // R7-5: the peek confirmed a real first content frame — reset the empty-turn streak
     return new Response(stream, {

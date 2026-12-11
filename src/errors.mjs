@@ -38,7 +38,12 @@ export function errorResponse(status, code, message, headers = {}) {
 // Exact model-level phrases only. A broad /unavailable/ would swallow "service unavailable".
 const MODEL_ONLY = /model is unavailable|model_not_found|model_not_supported|unsupported_model|not available for free|模型不存在|模型不可用|模型不支持/i
 const AUTH_FAIL = /invalid_token|invalid_grant|invalid_id_token|unauthorized|token_expired|api[_ ]?key[_ ]?not[_ ]?valid/i
-const CREDIT = /quota_exceeded|rate_limit|too many requests|insufficient_(?:balance|credit|quota)|余额不足|额度不足|次数用完/i
+// R12: the worker also reports exhaustion with SPACES ("quota exhausted for today", "quota exceeded",
+// "balance exhausted") in a 200 envelope. Only the underscore spellings were recognised, so those
+// messages fell through to `invalid_request` → errorResponse turned them into a 502 with NO
+// Retry-After — the host then retried an already exhausted pool instead of failing over.
+const CREDIT = /quota_exceeded|quota\s+exceeded|quota\s+exhausted|rate_limit|too many requests|insufficient_(?:balance|credit|quota)|balance\s+exhausted|credit\s+exhausted|out\s+of\s+credits|余额不足|额度不足|次数用完/i
+const BROKE = /insufficient_(?:balance|credit|quota)|quota_exceeded|quota\s+exceeded|quota\s+exhausted|balance\s+exhausted|credit\s+exhausted|out\s+of\s+credits|余额不足|额度不足|次数用完/i
 
 export function asApiError(status, payload) {
   const code = String(payload?.code ?? payload?.error?.code ?? payload?.error_code ?? "")
@@ -53,7 +58,7 @@ export function asApiError(status, payload) {
   if (status === 402 || status === 429 || CREDIT.test(code) || CREDIT.test(msg)) {
     // Quota/balance exhaustion vs transient rate-limit: the gateway reads 额度/余额/quota words
     // as "broke" and fails over instead of exponentially retrying the same exhausted pool.
-    const broke = status === 402 || /insufficient_(?:balance|credit|quota)|quota_exceeded|余额不足|额度不足|次数用完/i.test(`${code} ${msg}`)
+    const broke = status === 402 || BROKE.test(`${code} ${msg}`)
     const message = broke
       ? (msg || "RusherAI 额度/余额已用尽（quota exhausted），请切换账号或等待周额度刷新")
       : (msg || "RusherAI 被上游限流（rate limited），稍后重试")
@@ -61,7 +66,13 @@ export function asApiError(status, payload) {
   }
 
   if (status >= 500) return new ApiError(502, CODES.upstream, msg || "上游错误")
-  if (status === 404) return new ApiError(404, CODES.modelUnavailable, msg || "上游未找到该资源")
+  // R12: a 404 alone does NOT prove a model-level absence. A worker route that moved, a CF 404
+  // challenge page or an empty 404 used to become `404 model_unavailable` and the host shelved all
+  // nine aliases one by one (the exact failure D1 spent a round removing). Only the known model-level
+  // phrases (matched above) get 404; every other 404 is a retryable upstream failure.
+  if (status === 404) return MODEL_ONLY.test(`${code} ${msg}`)
+    ? new ApiError(404, CODES.modelUnavailable, msg || "该模型当前不可用")
+    : new ApiError(502, CODES.upstream, msg || "上游 404（非模型级）")
   return new ApiError(status || 502, code || CODES.invalidRequest, msg || "请求失败")
 }
 

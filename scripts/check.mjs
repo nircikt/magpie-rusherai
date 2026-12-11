@@ -67,6 +67,9 @@ try {
 
   const loader = await hooks.auth.loader(async () => null)
   check(typeof loader.baseURL === "string" && typeof loader.fetch === "function", "loader 给 baseURL+fetch（匿名可用）")
+  const { PROVIDER_NAME } = await import(new URL("provider.mjs", new URL("src/", entryUrl))).then((m) => ({ PROVIDER_NAME: m.PROVIDER_NAME }))
+check(PROVIDER_NAME === "RusherAI", `PROVIDER_NAME 与显示名一致（${PROVIDER_NAME}）`)
+  check(pkg.magpie?.name === "RusherAI" && pkg.magpie?.providers?.rusherai?.name === "RusherAI", "显示名三处一致（magpie.name / providers.rusherai.name / RusherAI）")
 
   // ---------- 3.5 runtime behaviour ----------
   const { createRelay } = await import(new URL("relay.mjs", new URL("src/", entryUrl)))
@@ -137,15 +140,18 @@ try {
 
   // R6-1: the MAIN quota window must never carry a truthy aside — the host coerces any string to true
   // and drops the window from routing. Fake a bonus>0 profile and inspect the weekly window shape.
+  // R12: a per-run nonce makes the usage-card key unique, so a 60 s disk cache from an earlier run
+  // cannot make this shape check inspect stale data.
+  const refreshForCheck = `check-${Date.now()}-${process.pid}-${Math.random().toString(36).slice(2)}`
   const fakeProfileFetch = async (url) => {
     const u = String(url)
     const J = (o, s = 200) => new Response(JSON.stringify(o), { status: s, headers: { "content-type": "application/json" } })
-    if (u.includes("securetoken")) return J({ id_token: "ID", user_id: "uid-check", refresh_token: "CHECK-R6", expires_in: "3600" })
+    if (u.includes("securetoken")) return J({ id_token: "ID", user_id: "uid-check", refresh_token: refreshForCheck, expires_in: "3600" })
     if (u.includes("/documents/users/")) return J({ fields: { used: { integerValue: "12000000" }, periodStart: { integerValue: String(Date.now() - 3_600_000) }, bonusTokens: { integerValue: "5000000" }, weeklyTokens: { integerValue: "50000000" }, referralCount: { integerValue: "0" } } })
     return J({})
   }
   const hooksR6 = await factories[0][1]({ client: {} }, { fetch: fakeProfileFetch })
-  const uR6 = await hooksR6.auth.usage(async () => ({ type: "api", key: "CHECK-R6-ASIDE" }))
+  const uR6 = await hooksR6.auth.usage(async () => ({ type: "api", key: refreshForCheck }))
   const weeklyR6 = (uR6.windows ?? []).find((w) => w.name === "每周额度")
   check(!!weeklyR6 && !weeklyR6.aside, "主额度窗无 truthy aside（宿主强转 true 会踢出路由，R6-1）")
   check(weeklyR6?.used === 24, `主额度窗 used 如实上报 24%（实际 ${weeklyR6?.used}）`)
@@ -155,6 +161,18 @@ try {
   for (const name of ["status", "models", "checkin", "balance", "referral"]) {
     check(typeof hooks.tool?.[name]?.execute === "function", `工具 ${name} 存在且有 execute`)
     check(hooks.tool?.[name]?.args?.type === "object" && hooks.tool?.[name]?.args?.additionalProperties === false, `工具 ${name} args 是闭合 JSON Schema`)
+
+  // R12: host-contract assertions on the ACTUAL usage-card result (plan/signIn/actions live there,
+  // not on the hook object — asserting hooks.agent.plan would test a field that never existed).
+  check(typeof uR6.plan === "string" && uR6.plan.length > 0, `usage.plan 非空（${uR6.plan}）`)
+  check(uR6.signIn === undefined || ["kept","expired"].includes(uR6.signIn), `usage.signIn 是宿主枚举（${uR6.signIn}）`)
+  const idxSrc = readFileSync(join(root, "index.mjs"), "utf8")
+  const cardBlock = /const CARD_ACTIONS = \[([\s\S]*?)\n\]/.exec(idxSrc)?.[1] ?? ""
+  const cardIds = [...cardBlock.matchAll(/id:\s*"([^"]+)"/g)].map((m) => m[1])
+  check(cardIds.length > 0 && cardIds.length <= 4 && cardIds.every((id) => /^[a-z0-9_-]{1,40}$/.test(id)), `cardActions ≤4 且 id 合规（${cardIds.join(",")}）`)
+  const outcomeSrc = readFileSync(join(root, "index.mjs"), "utf8") + readFileSync(join(root, "src/tools.mjs"), "utf8")
+  const outcomes = [...outcomeSrc.matchAll(/outcome:\s*"([a-z_]+)"/g)].map((m) => m[1])
+  check(outcomes.length > 0 && outcomes.every((o) => ["claimed","done","failed","inactive","created","already"].includes(o)), `checkin.outcome 只用宿主可判别枚举（${[...new Set(outcomes)].join(",")}）`)
   }
 } catch (error) {
   problems.push(`动态 import / 行为自检失败：${error?.message ?? error}`)

@@ -190,6 +190,35 @@ test("weekly display uses weekly-only remaining, not bonus-inflated available (R
   assert.match(weekly.display, /^38\.00M \/ 50\.00M/, "display must not read 43.00M/50.00M (bonus in numerator)")
 })
 
+test("a site-reported ZERO allowance is not advertised as a fresh, fully-free account (R12)", async () => {
+  // summarizeProfile now keeps a genuine weeklyTokens:0 instead of substituting 50M. Without a guard the
+  // percentage became a guarded 0 → "0% used / 100% free" → the host sorts this account FIRST, the exact
+  // fabricated reading R8-1 fixed for `used`. A zero allowance must carry no used/limit at all.
+  const fields = profileFields({ weeklyTokens: { integerValue: "0" }, used: { integerValue: "0" }, bonusTokens: { integerValue: "0" } })
+  const plugin = await RusherAIPlugin({ directory: "" }, { fetch: fakeAuthFetch(fields) })
+  const u = await plugin.auth.usage(async () => ({ type: "api", key: "REFRESH-ZERO-WEEKLY" }))
+  const weekly = u.windows.find((w) => w.name === "每周额度")
+  assert.ok(weekly, "the weekly window still renders")
+  assert.ok(weekly.used == null, "no fabricated 0% for an account with no allowance")
+  assert.ok(weekly.limit == null, "no 100% limit when the allowance is zero")
+  assert.match(weekly.display, /0\.00M \/ 0\.00M/, "display shows the real zero")
+  assert.match(weekly.display, /未分配周额度/, "and says why")
+})
+
+test("an UNKNOWN used is reported as unknown in the display too, not a full 50M card (R12)", async () => {
+  // R8-1 made the numeric `used` key disappear when the vendor did not report it; the display still
+  // used the derived weeklyLeft (= weekly - 0) and rendered a completely full account.
+  const { used: _unused, ...withoutUsed } = profileFields()
+  const fields = { ...withoutUsed, bonusTokens: { integerValue: "0" } }
+  const plugin = await RusherAIPlugin({ directory: "" }, { fetch: fakeAuthFetch(fields) })
+  const u = await plugin.auth.usage(async () => ({ type: "api", key: "REFRESH-UNKNOWN-USED" }))
+  const weekly = u.windows.find((w) => w.name === "每周额度")
+  assert.ok(weekly, "weekly window present")
+  assert.ok(!("used" in weekly), "no fabricated used percentage")
+  assert.match(weekly.display, /已用未知/, "the card SAYs the reading is unknown")
+  assert.doesNotMatch(weekly.display, /50\.00M \/ 50\.00M/, "no fabricated full allowance")
+})
+
 test("auth.maxConcurrency equals the manifest — auth overrides pkg, so a stale 1 silently defeats D4 (R6-2)", async () => {
   const plugin = await boot()
   assert.equal(plugin.auth.maxConcurrency, pkg.magpie.maxConcurrency, "auth-level value wins; keep it equal to the manifest")

@@ -26,6 +26,8 @@ const jsonRes = (obj, status = 200) => () =>
 const sseRes = (body) => () => new Response(body, { status: 200, headers: { "content-type": "text/event-stream" } })
 
 const chatInit = (payload) => ({ method: "POST", body: JSON.stringify(payload) })
+// A private cooldown state per relay: the shared one would carry emptyStreak/cooldown between turns.
+const freshState = () => ({ emptyStreak: 0, cooldownUntil: 0, lastRefusal: null })
 
 test("normalizeContent flattens OpenAI content parts", () => {
   assert.equal(normalizeContent("a"), "a")
@@ -614,7 +616,7 @@ test("200 header then keepalive-only silence cools down after two turns; third i
 test("grace:'' keeps the default early-exit grace, not a silent 0 (R7-6)", async () => {
   // race 3: first attempt a fast 404, two siblings hang. With the default grace the round returns at
   // first-refusal + grace (~3 s); a silent grace=0 would burn the full 5 s budget (no early exit).
-  const fetchImpl = fakeFetch([jsonRes({ error: "unavailable" }, 404), () => new Promise(() => {}), () => new Promise(() => {})])
+  const fetchImpl = fakeFetch([jsonRes({ error: "This model is unavailable for free" }, 404), () => new Promise(() => {}), () => new Promise(() => {})])
   const relay = createRelay({ fetchImpl, options: { race: 3, rounds: 1, grace: "", deadline: 5000 } })
   const t0 = Date.now()
   const res = await relay("https://x/v1/chat/completions", chatInit({ model: "sol", messages: [{ role: "user", content: "hi" }], stream: false }))
@@ -648,4 +650,94 @@ test("sseEvents terminates at [DONE] even if the socket stays open (R7-8)", asyn
   const end = await Promise.race([it.next(), new Promise((r) => setTimeout(() => r("hung"), 1500))])
   assert.notEqual(end, "hung", "[DONE] must terminate without waiting for the socket to close")
   assert.equal(end.done, true)
+})
+
+test("a non-stream body cut by the budget is a 504 timeout, not a 502 'empty stream' (R12)", async () => {
+  // Same upstream, same budget: the streaming path already answered 504 upstream_timeout while the
+  // aggregating path answered 502 "上游流为空" — a wrong class AND a misleading diagnosis for the very
+  // same keepalive-only silence (O16 parity).
+  const keepaliveOnly = () => new Response(new ReadableStream({
+    start(c) { c.enqueue(new TextEncoder().encode(": keepalive\n\n")) }, // no data frame, never closes
+  }), { status: 200, headers: { "content-type": "text/event-stream" } })
+  const init = (stream) => chatInit({ model: "sol", messages: [{ role: "user", content: "hi" }], stream })
+  for (const stream of [true, false]) {
+    const relay = createRelay({ fetchImpl: keepaliveOnly, state: freshState(), options: { race: 1, rounds: 1, grace: 0, deadline: 1500 } })
+    const res = await relay("https://x/v1/chat/completions", init(stream))
+    const body = await res.json()
+    assert.equal(res.status, 504, `stream=${stream} must time out, not report a transport failure`)
+    assert.equal(body.error.code, "upstream_timeout")
+  }
+})
+
+test("a 200 text/html challenge page feeds the empty-turn streak instead of retrying forever (R12)", async () => {
+  // R7-5's rule is "every empty turn feeds the streak" — the 200-then-socket-reset path obeyed it but
+  // the challenge-page path returned early, so a persistently challenged endpoint burned the full
+  // budget every turn and NEVER cooled down.
+  __resetRelayState()
+  const challenge = () => new Response("<html><body>Just a moment...</body></html>", { status: 200, headers: { "content-type": "text/html" } })
+  let calls = 0
+  const fetchImpl = () => { calls++; return challenge() }
+  const relay = createRelay({ fetchImpl, options: { race: 1, rounds: 1, grace: 0, deadline: 3000 } })
+  const init = chatInit({ model: "sol", messages: [{ role: "user", content: "hi" }], stream: false })
+  const r1 = await relay("https://x/v1/chat/completions", init)
+  assert.equal(r1.status, 502)
+  const r2 = await relay("https://x/v1/chat/completions", init)
+  assert.equal(r2.status, 502)
+  const before = calls
+  const r3 = await relay("https://x/v1/chat/completions", init)
+  assert.equal(r3.status, 429, "two empty turns must establish the cooldown")
+  assert.equal(calls, before, "the cooled-down turn makes zero upstream calls")
+})
+
+test("a non-chat request (GET /v1/models) is refused instead of becoming a real chat turn (R12)", async () => {
+  let calls = 0
+  const fetchImpl = () => { calls++; return new Response(JSON.stringify({ content: "pong" }), { status: 200, headers: { "content-type": "application/json" } }) }
+  const relay = createRelay({ fetchImpl, state: freshState(), options: { race: 3, rounds: 1, grace: 0, deadline: 3000 } })
+  const res = await relay("https://gw/v1/models", { method: "GET" })
+  assert.equal(res.status, 404)
+  assert.equal((await res.json()).error.code, "not_implemented")
+  assert.equal(calls, 0, "no upstream budget may be spent on a directory probe")
+  assert.equal(res.headers.get("x-magpie-sign-in"), "kept", "a 404 probe says nothing about the credential")
+  // The real chat path still goes upstream.
+  const ok = await relay("https://gw/v1/chat/completions", chatInit({ model: "sol", messages: [{ role: "user", content: "hi" }], stream: false }))
+  assert.equal(ok.status, 200)
+  assert.ok(calls > 0)
+})
+
+test("only MODEL-LEVEL 404s shelve a model; a route/CF 404 is a retryable upstream error (R12)", async () => {
+  const init = chatInit({ model: "sol", messages: [{ role: "user", content: "hi" }] })
+  for (const body of ["Not Found", "<!DOCTYPE html><html>Just a moment...</html>"]) {
+    const fetchImpl = () => new Response(JSON.stringify({ error: body }), { status: 404, headers: { "content-type": "application/json" } })
+    const relay = createRelay({ fetchImpl, state: freshState(), options: { race: 1, rounds: 1, grace: 0, deadline: 3000 } })
+    const res = await relay("https://x/v1/chat/completions", init)
+    assert.equal(res.status, 502)
+    assert.equal((await res.json()).error.code, "upstream_error")
+    assert.equal(res.headers.get("x-magpie-sign-in"), "kept")
+  }
+  // The site's real model-level phrase must KEEP the 404 / model_unavailable behaviour.
+  const model404 = () => new Response(JSON.stringify({ error: "This model is unavailable for free" }), { status: 404, headers: { "content-type": "application/json" } })
+  const relay2 = createRelay({ fetchImpl: model404, state: freshState(), options: { race: 1, rounds: 1, grace: 0, deadline: 3000 } })
+  const res2 = await relay2("https://x/v1/chat/completions", init)
+  assert.equal(res2.status, 404)
+  assert.equal((await res2.json()).error.code, "model_unavailable")
+})
+
+test("a 200 envelope reporting quota exhaustion with SPACES maps to 429 + Retry-After (R12)", async () => {
+  const init = chatInit({ model: "sol", messages: [{ role: "user", content: "hi" }] })
+  for (const msg of ["quota exhausted for today", "quota exceeded", "balance exhausted"]) {
+    const fetchImpl = () => new Response(JSON.stringify({ error: msg }), { status: 200, headers: { "content-type": "application/json" } })
+    const relay = createRelay({ fetchImpl, state: freshState(), options: { race: 1, rounds: 1, grace: 0, deadline: 3000 } })
+    const res = await relay("https://x/v1/chat/completions", init)
+    const body = await res.json()
+    assert.equal(res.status, 429, `${msg}: exhaustion is not a 502`)
+    assert.equal(body.error.code, "rate_limited")
+    assert.match(body.error.message, /exhaust|quota|额度|余额/i)
+    assert.equal(res.headers.get("retry-after"), "60", "exhaustion backs off for a minute")
+  }
+  // A plain rate-limit still gets the short 2s backoff.
+  const limited = () => new Response(JSON.stringify({ error: "rate_limit exceeded" }), { status: 200, headers: { "content-type": "application/json" } })
+  const relay3 = createRelay({ fetchImpl: limited, state: freshState(), options: { race: 1, rounds: 1, grace: 0, deadline: 3000 } })
+  const res3 = await relay3("https://x/v1/chat/completions", init)
+  assert.equal(res3.status, 429)
+  assert.equal(res3.headers.get("retry-after"), "2")
 })

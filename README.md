@@ -23,7 +23,7 @@ RusherAI（<https://rusherai.com>）的 magpie 反代插件：把站点的免费
 | 活动 | 邀请码 `RUSH` + 6 位（字母表 `ABCDEFGHJKLMNPQRSTUVWXYZ23456789`）；被邀请人兑换后，邀请人 `bonusTokens += 5,000,000`、`referralCount += 1`，并写 `referrals/{newUid}` |
 | 限额 | `maxConcurrency` 取 3（实测上游 30 并发 0×429，多 agent 可并行）；单个请求内部默认 3 并发竞速、`rounds=1`（见下节）。免费池对部分模型/部分时刻直接回 `404 This model is unavailable for free…` |
 
-没有发现：每日签到接口、充值接口、图片/文件上传、工具调用（function calling）。所以插件**不声明** `toolcall`，也不假装有每日签到。
+没有发现：每日签到接口、充值接口、图片/文件上传、工具调用（function calling）。模型条目**显式声明 `toolcall:false`**（宿主据此不发 tools，不是让字段缺失）；`checkin` 工具只是把满 7 天的 `used` 在客户端归零并顺手领待领邀请奖励，站点并没有每日签到接口。
 
 ### 免费池是随机路由，不是开关（实测 136 次）
 
@@ -31,15 +31,18 @@ RusherAI（<https://rusherai.com>）的 magpie 反代插件：把站点的免费
 |---|---|
 | 命中率 | 同一请求 200 ≈ **3%**（gpt-6-astra 稳定矩阵 1/20；8 个模型并发 0/24） |
 | 200 的延迟 | 4.19 s / 37.29 s / 47.75 s —— **命中反而常常更快** |
-| 404 的延迟 | p50 **46.1 s**，min 14.5 s，max 61.1 s（所以超时必须 ≥90 s，否则把 404 误判成超时） |
+| 404 的延迟 | p50 **46.1 s**，min 14.5 s，max 61.1 s（插件硬预算取 50 s，首个拒绝后 3 s 宽限提前退出） |
 | 404 原文 | `This model is unavailable for free. The paid version is available now - use this slug instead: …`（未知 modelId 也是这句，上游不校验 id） |
 | 配额 | 30 次同秒并发 + 24 次并发流式：0×429、0×403、无 `Retry-After` —— 不是按分钟/IP 计数 |
 | 参数 | `thinking` / `deepSearch` / `stream` / UA **都不提升成功率**（各 0/9） |
 | Origin | 只认逐字符 `https://rusherai.com`；`http://`、`www.`、尾斜杠、大小写、`null`、缺失全部 403（0.4–0.9 s）。`Referer` 任意值都放行 |
 | 错误面 | 空 body/坏 JSON → 400 `Invalid JSON body`；缺 `messages` → 400 `messages is required`；`OPTIONS` → 204；`GET` → 404 |
 
-所以插件的策略是**同一请求小批量竞速**（单轮 3 并发，第一个 200 胜出、其余 abort），把 3% 抬到约 **9%**；全部落空才如实回 404。这不是伪造：站点自己的用户就是「再点一次发送」。首字节宽限 90 s，流中断阈值 120 s。
+所以插件的策略是**同一请求小批量竞速**（单轮 3 并发，第一个 200 胜出、其余 abort），把 3% 抬到约 **9%**；全部落空才如实回 404。这不是伪造：站点自己的用户就是「再点一次发送」。上游硬预算 50 s（首个拒绝后 3 s 宽限提前退出），流中断阈值 120 s。
 可用 `{ "race": 1-8, "rounds": 1-3, "deadline": 毫秒 }` 调整（竞速上限 8：实测 30 并发 0×429，n=8 命中率≈21.6% vs n=3≈8.7%；默认仍 3）。
+
+邀请工具 `magpie-rusherai_referral` 支持 `{ "action": "info"|"claim", "cursor": "<完整 referrals 文档名>" }`：一次最多读 1000 行，返回 `truncated` 与 `nextCursor`；把 `nextCursor` 原样传回即从该行之后续领（不重不漏）。
+转发器内部选项 `grace`（毫秒）是「首个真实上游拒绝之后，兄弟竞速还要等多久」；缺省/空串回退默认 3000 ms，设为 0 会关掉这条提前退出通道——只有明确需要全预算时才改。
 
 **每个回合有 50 s 硬预算**（宿主测速 60 s 就放弃并显示 `no answer in 1m0s`，而两轮竞速要 88–97 s——必须先于宿主回答）：到点 abort 全部在途请求；若 10 分钟内见过真实上游拒绝，就把**那条拒绝原文+时间戳**作为诊断一并返回；从没见过就明确 504 `upstream_timeout`。测速从此拿到的是池子的真实判定，不是「没有响应」。
 
@@ -92,7 +95,7 @@ OpenAI 兼容：`/v1/chat/completions`（流式/非流式）、`/v1/models`。�
 | 工具（宿主全名） | 作用 |
 |---|---|
 | `magpie-rusherai_status` | 快速体检：worker 健康、登录状态、模型清单（`{"probe":true}` 才额外探一次聊天端点，约 45 s） |
-| `magpie-rusherai_models` | 实测可用性：默认测 `gpt-6-astra`，`models:[…]` 一次一个（`maxItems:1`）；上游连 404 都要 ~45 s，多余的 id 在 `remaining` 里列出 |
+| `magpie-rusherai_models` | 实测可用性：默认测 `gpt-6-astra`；`models:[…]` 一次一个（`maxItems:1`）；`remaining` 列出**本轮未测的目录模型**（已测的 1 个与 `ignored` 里的非法 id 都不在其中），下次按这个列表再测 |
 | `magpie-rusherai_checkin` | 周额度签到（窗口滚动 + 余额报告） |
 | `magpie-rusherai_balance` | 余额、奖励、邀请次数、邀请码与分享链接 |
 | `magpie-rusherai_referral` | `action=info` 看自己的码/待领数；`action=claim` 领自己名下每个有效邀请的 5M；`code=RUSHXXXXXX` 兑换别人的码 |
@@ -123,7 +126,7 @@ OpenAI 兼容：`/v1/chat/completions`（流式/非流式）、`/v1/models`。�
 | 上游 | 插件 |
 |---|---|
 | `404 This model is unavailable for free…` | `404 model_unavailable`（只搁置这个模型，不动账号） |
-| 429 / `rate_limit` | `429` + `Retry-After: 2`（宿主换号） |
+| 429 / `rate_limit` | `429` + `Retry-After: 2`（宿主换号）；若上游自带 `retry-after` 则原样透传（实测见过 3600）；额度耗尽类 200 信封也按 429 + `Retry-After` 退避 |
 | 5xx | **默认不重试**（`rounds` 默认 1）；显式把 `rounds` 调到 ≥2 才在预算内再竞速一轮，仍失败则 `502`（只有没产出任何字节时才重试） |
 | 200 里塞 `{"error":…}` | 归一成错误事件，绝不当正文吞掉 |
 | 空内容 | `502 upstream_error`，不返回空白回答 |
@@ -139,7 +142,7 @@ OpenAI 兼容：`/v1/chat/completions`（流式/非流式）、`/v1/models`。�
 ## 七、开发
 
 ```bash
-node --test tests/*.test.mjs                                                        # 全量 143 用例（下方自检表）
+node --test tests/*.test.mjs                                                        # 全量 156 用例（下方自检表）
 node scripts/check.mjs                                                             # 交付自检
 ```
 
@@ -147,8 +150,9 @@ node scripts/check.mjs                                                          
 index.mjs            装配：config / auth / provider / tool
 src/provider.mjs     基址、9 个模型、模型条目工厂
 src/relay.mjs        /api/chat 翻译成 OpenAI（SSE 重建 + 看门狗 + 有限重试）
-src/firebase.mjs     Firebase Auth + Firestore REST（登录/续期/读写/事务）
+src/firebase.mjs     Firebase Auth + Firestore REST（登录/续期/读写/事务 + 分页游标）
 src/tools.mjs        体检、模型矩阵、签到、余额、邀请
+src/errors.mjs       HTTP/错误码归一（404 仅模型级搁置、额度耗尽 → 429）
 src/firebase-key.mjs 站点公开的 Firebase Web API key（唯一持有处）
 ```
 
@@ -198,7 +202,7 @@ src/firebase-key.mjs 站点公开的 Firebase Web API key（唯一持有处）
 | **0.2.10 R7-5 200 后空回合冷却** | 200 头后纯 keepalive 三回合 | t1 超时→t2 建立冷却→t3 **429 零上游**（修复前 200 头即复位 streak，永不冷却、502/504 放大无界） |
 | **0.2.10 R7-7 挑战页假阳** | 200 text/html（CF 挑战） | **502**（修复前 HTML 被当助手正文假阳）；text/plain 仍正常取正文 |
 | **0.2.10 R7-9 邀请码防撞** | 所有候选码均属他人 | 重试上限后**失败关闭**、零 referralCodes 覆盖（修复前 upsert 覆盖他人 uid 丢奖励） |
-| 单元测试 | `node --test tests/*.test.mjs` | **143/143 通过**（含 R7-1..R7-9 + R8-1..R8-6 + R9-1..R9-3 + R10-1..R10-3 + R11 回归） |
+| 单元测试 | `node --test tests/*.test.mjs` | **156/156 通过**（含 R7-1..R7-9 + R8-1..R8-6 + R9-1..R9-3 + R10-1..R10-3 + R11/R12 回归） |
 | 交付自检 | `node scripts/check.mjs` | **258 项全部通过** |
 
 > 上游免费池排队延迟（404 p50 ~46 s）是服务器行为，插件无法压缩；插件的价值在于：① 50 s 硬预算**真正生效**（不再被吞信号的 fetch 拖到 90 s）；② 首个拒绝后 3 s 宽限提前退出（仅对真实上游状态启动，传输错误不误杀兄弟）；③ **落盘冷却缓存让第二回合之后的请求 0 s 应答**，并消除 504 触发的网关重试放大；④ 0.2.4 修复邀请流水对真实 API 静默全废（#224）、流式错误伪装成功，并把登录态 idToken 落盘缓存；⑤ 0.2.5 修复 redeem 换码/并发分叉错领（P1）、claim 本机并发双领、流式预读裸抛/无预算/丢 Retry-After/无信息首帧、usage 缓存落盘与 TTL 现取、idToken 401 失效回路、探测硬超时；⑥ 0.2.6 根治 claim 锁双领残留（原子 rename 抢占 + Firestore 50s 硬闸）、deadline 保留已落定真实拒绝、grace 仅对慢 404 启动、未知 action 拒绝落穿、查询失败不误报空、上游 Retry-After 透传；⑦ 0.2.7 补全额度卡片 4 按钮 + 签到自动领邀请 + reasoning_effort/web_search 映射 + invitedBy/奖励窗口，修 B1 缓存泄露按钮、C1 终局 token 误 kept、A1 写落别账号、B2 双闸串行超时、B7 过期窗旧值，冷却改 429 退避不 shelve、竞速上限 8、并发 3、Firebase 错误中文化；⑧ 0.2.8 第六轮自检（audit-r6 子代理 + 本人复核，宿主内嵌运行时源码逐行核对）：主额度窗去掉会被宿主强转 true 的 `aside` 字符串（P1，耗尽账号不再被踢出路由）、`auth.maxConcurrency` 与 manifest 对齐为 3（契约 auth 覆盖 manifest）、超时+新鲜拒绝改 429 退避不 shelve（与 D1 同口径）、usage 读 401 自愈重铸、withSession 硬闸真 abort 底层 fetch（不再孤儿持锁）、status 体检显示宿主当前账号、pingModel 200+error 信封不再假阳、authRefresh 拒绝拿邮箱当 refresh token；⑨ 0.2.9 装机后真实网关聊天实测暴露并修复 R6-6：慢池纯超时永不冷却致网关 504 重试无限放大——任何空回合都喂冷却 streak（PROBE 成功 ~4s，50s 静默即拒绝证据）、即时裁决改 `cooling` 单独触发（无拒绝记录引用静默证据），首个纯超时仍诚实 504、第二个空回合建立冷却、后续即时 429 零上游调用；⑩ 0.2.10 第七轮自检（audit-r7 子代理 + 本人复核）：取消语义根治（R7-1 用户取消不喂冷却、R7-2 sseEvents 先 reject 后 cancel 不再把取消吞成 EOF 伪装完整成功、R7-3 peek 超时归 504 与竞速/正文同口径）、R7-5 200 头后纯 silence 也喂冷却（streak 复位延后到确认真实正文，补 R6-6 缺口）、R7-4 快 502 不再掩盖已落地池级 404 证据、R7-6 grace 空串回退默认不静默关早退、R7-7 CF 挑战 HTML 不再被当助手正文（A1 假阳）、R7-8 上游 [DONE] 即终止不再拖到 idle 超时翻成功为失败、R7-9 邀请码写前查重防撞覆盖他人。

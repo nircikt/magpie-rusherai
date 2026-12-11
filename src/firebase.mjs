@@ -232,12 +232,17 @@ export async function idTokenFrom(auth, { fetchImpl = fetch } = {}) {
 export function authRefresh(auth) {
   if (!auth) return ""
   if (typeof auth === "string") return auth.trim()
-  const direct = String(auth.key ?? auth.refresh ?? "").trim()
-  if (direct) return direct
+  // R12: `??` treats an EMPTY `key` as a present value, so a record whose `key` was cleared (host
+  // rotation, a partial write, an import that kept `refresh` only) but whose `refresh` still held the
+  // token resolved to "" — the account then looked ANONYMOUS and every Firestore tool demanded a
+  // re-login while a perfectly valid token sat in the same record. Take the first NON-EMPTY string.
+  for (const field of [auth.key, auth.refresh]) {
+    if (typeof field === "string" && field.trim()) return field.trim()
+  }
+  const access = typeof auth.access === "string" ? auth.access.trim() : ""
   // R6-P3: `access` holds the account EMAIL for login records, not a refresh token. Only accept it as
   // a last-resort token when it does not look like an email — else a malformed record (key lost) would
   // send the email to securetoken → INVALID_REFRESH_TOKEN → wrongly mark a live account expired.
-  const access = String(auth.access ?? "").trim()
   return access.includes("@") ? "" : access
 }
 
@@ -354,7 +359,15 @@ export async function runQueryAll({ collection, field, op = "EQUAL", value, page
   for (let page = 0; page < 12; page++) {
     const limit = Math.min(pageSize, maxRows - seen.size)
     const batch = await runQuery({ collection, field, op, value, limit, cursorAfter: cursor, idToken, fetchImpl, signal })
-    for (const doc of batch) {
+    // R12: drop a re-served boundary document. `startAt {values, before:false}` is the exclusive
+    // (startAfter) shape — the same one the JS SDK emits — so a correct backend never re-serves the
+    // cursor row. But a backend that DID serve it inclusively made every page yield limit-1 new rows
+    // and left `tail === cursor`, i.e. a continuation cursor that can never advance: a caller
+    // following the "continue with cursor=…" hint would loop forever with zero progress. Filtering the
+    // exact boundary doc keeps the scan progressing under either semantics; `batch.length` (not the
+    // filtered length) still drives the short-page test, so completeness is unchanged.
+    const served = cursor ? batch.filter((d) => d?._name !== cursor) : batch
+    for (const doc of served) {
       const key = doc?._name ?? doc?.id ?? doc?.uid ?? doc?.newUserUid ?? JSON.stringify(doc)
       if (!seen.has(key)) {
         seen.set(key, doc)
@@ -365,8 +378,10 @@ export async function runQueryAll({ collection, field, op = "EQUAL", value, page
     const capped = seen.size >= maxRows && batch.length >= limit
     if (capped) return { rows: [...seen.values()], truncated: true, nextCursor: lastReturned }
     if (batch.length < limit) return { rows: [...seen.values()], truncated: false, nextCursor: null }
-    const tail = batch[batch.length - 1]?._name ?? null
-    if (!tail || tail === cursor) return { rows: [...seen.values()], truncated: true, nextCursor: lastReturned }
+    const tail = served[served.length - 1]?._name ?? null
+    // No new row to anchor on (the page repeated what we already scanned) → an incomplete read with NO
+    // usable cursor. Returning the old cursor here was a lie: resuming from it makes no progress.
+    if (!tail || tail === cursor) return { rows: [...seen.values()], truncated: true, nextCursor: null }
     cursor = tail
   }
   return { rows: [...seen.values()], truncated: true, nextCursor: lastReturned }
@@ -454,7 +469,12 @@ function reportedNumber(v) {
 
 export function summarizeProfile(raw) {
   if (!raw) return null
-  const weekly = Number(raw.weeklyTokens) || WEEKLY_TOKENS
+  // R12: a GENUINE `weeklyTokens: 0` (a revoked/blocked plan) used to fall back to the 50M default via
+  // `Number(x) || WEEKLY_TOKENS`, so the card advertised a full allowance for an account that has none —
+  // the same "fabricated reading" class as R8-1's fabricated `used`. Only an ABSENT / non-numeric
+  // weeklyTokens falls back to the site's own initialiser value; a reported 0 stays 0.
+  const reportedWeekly = reportedNumber(raw.weeklyTokens)
+  const weekly = reportedWeekly !== null && reportedWeekly >= 0 ? reportedWeekly : WEEKLY_TOKENS
   // R8-1 (O5 / §P4.3 iron rule 2): preserve `used` nullability. `Number(null/undefined/"abc")||0`
   // fabricated a 0 for an UNKNOWN used, and the main routing window then reported used:0 — the host
   // reads 0% used as a fresh account and routes it to the FRONT. Unknown used must stay unknown so
@@ -485,7 +505,9 @@ export function summarizeProfile(raw) {
     weeklyLeft,
     available: weeklyLeft + bonus,
     // null when used is unknown → windowsFrom omits `used` (never fabricate 0 for routing).
-    usedPct: usedKnown ? (weekly > 0 ? Math.min(100, Math.round((used / weekly) * 1000) / 10) : 0) : null,
+    // R12: clamp BOTH ends. Only the 100 cap existed, so a negative `used` (corrupt doc) produced a
+    // negative percentage that the card renders as a negative bar.
+    usedPct: usedKnown ? (weekly > 0 ? Math.max(0, Math.min(100, Math.round((used / weekly) * 1000) / 10)) : 0) : null,
     windowExpired: Boolean(periodStart) && Date.now() - periodStart >= WEEK_MS,
     msUntilReset: periodStart ? Math.max(0, periodEnds - Date.now()) : 0,
   }

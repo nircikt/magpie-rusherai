@@ -449,7 +449,23 @@ function windowsFrom(raw) {
   // An UNKNOWN used must omit the key (host → null → not routed); inventing used:0 makes the
   // host treat the account as untouched and route it FIRST. A known 0 is a real 0% (keep it);
   // an expired window legitimately rolls back to 0.
-  const usedValue = expired ? 0 : (s.usedKnown ? s.usedPct : null)
+  // R12: a ZERO allowance has no routable capacity at all. Since summarizeProfile now keeps a
+  // site-reported `weeklyTokens: 0` instead of silently substituting 50M, the percentage would be a
+  // guarded 0 → "0% used, 100% free" → the host routes this account FIRST, which is the same
+  // fabricated-reading failure R8-1 fixed for `used`. Omit the numbers (host → null → not routed).
+  const hasAllowance = s.weeklyTokens > 0
+  const usedValue = !hasAllowance || (!s.usedKnown && !expired) ? null : (expired ? 0 : s.usedPct)
+  // R12: the display must tell the same truth as the `used` key. `summarizeProfile` folds an UNKNOWN
+  // used into 0 for derived maths, so reusing `weeklyLeft` here rendered "50.00M / 50.00M" (a full
+  // card) for a profile whose `used` the host was explicitly TOLD to treat as unknown. Keep the
+  // honest reading in every branch instead of only guarding the numeric key.
+  const quotaDisplay = !hasAllowance
+    ? `${(s.weeklyTokens / 1e6).toFixed(2)}M / ${(s.weeklyTokens / 1e6).toFixed(2)}M（站点未分配周额度）`
+    : expired
+      ? `${(weeklyLeft / 1e6).toFixed(2)}M / ${(s.weeklyTokens / 1e6).toFixed(2)}M（窗口已到期，签到后归零）`
+      : s.usedKnown
+        ? `${(weeklyLeft / 1e6).toFixed(2)}M / ${(s.weeklyTokens / 1e6).toFixed(2)}M`
+        : `${(s.weeklyTokens / 1e6).toFixed(2)}M 上限（已用未知）`
   return [{
     name: "每周额度",
     ...(usedValue != null ? { used: usedValue, limit: 100 } : {}),
@@ -460,7 +476,7 @@ function windowsFrom(raw) {
     // silently hid used% from routing for every bonus>0 account (live-proven via gateway quotas:
     // 每周额度 came back aside:true). Bonus lives in its own non-routing window below.
     // R6-4: display uses weekly-only remaining; bonus in the numerator read as >100% of the limit.
-    display: `${(weeklyLeft / 1e6).toFixed(2)}M / ${(s.weeklyTokens / 1e6).toFixed(2)}M${expired ? "（窗口已到期，签到后归零）" : ""}`,
+    display: quotaDisplay,
   }, ...(s.bonusTokens > 0 ? [{
     // E3: bonus credit is a separate, non-routing window (contract §P4.3 iron rule 2: aside + balance,
     // never `used`, or the host will treat it as exhaustible capacity and shelve the model).

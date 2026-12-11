@@ -116,6 +116,32 @@ test("balance exposes code, share url and invite list", async () => {
   rmSync(dir, { recursive: true, force: true })
 })
 
+test("balance does not claim hidden invitees when the ledger has EXACTLY 20 rows (R12)", async () => {
+  // With `limit: 20` and `length >= 20`, a ledger of exactly 20 was reported as truncated — a warning
+  // about invitees that did not exist. Reading 21 and flagging only when the 21st row exists is exact.
+  const rows = (n) => Array.from({ length: n }, (_, i) => ({ document: { fields: toFirestore({ newUserUid: `u${i}`, newUserName: `U${i}`, createdAt: 1 }) } }))
+  const balanceWith = async (count) => {
+    const dir = accountDir()
+    const fetchImpl = async (url, init = {}) => {
+      const u = String(url)
+      if (u.includes("securetoken.googleapis.com")) return new Response(JSON.stringify({ id_token: "ID-TOKEN", refresh_token: "REFRESH-TOKEN-VALUE", user_id: UID, expires_in: "3600" }), { status: 200 })
+      if (u.includes(":runQuery")) {
+        const body = JSON.parse(init.body)
+        assert.equal(body.structuredQuery.limit, 21, "read one extra row to prove truncation")
+        return new Response(JSON.stringify(rows(count).slice(0, body.structuredQuery.limit)), { status: 200 })
+      }
+      if (u.includes(`users/${UID}`)) return new Response(JSON.stringify({ fields: toFirestore(baseProfile({ referralCount: count })) }), { status: 200 })
+      if (u.includes("referralCodes/")) return new Response("{}", { status: 404 })
+      return new Response("{}", { status: 404 })
+    }
+    const result = await balanceInfo({ directory: dir, fetchImpl })
+    rmSync(dir, { recursive: true, force: true })
+    return result
+  }
+  assert.equal("inviteesTruncated" in (await balanceWith(20)), false, "exactly 20 is a COMPLETE read")
+  assert.equal((await balanceWith(21)).inviteesTruncated, true, "a 21st row proves more exist")
+})
+
 test("referral with no code returns the share info and writes nothing", async () => {
   const dir = accountDir()
   const fetchImpl = fakeFirestore({ profile: baseProfile() })
@@ -645,6 +671,32 @@ test("authRefresh never uses an email-looking access field as a refresh token (R
   assert.equal(authRefresh({ refresh: "R-ONLY" }), "R-ONLY")
   assert.equal(authRefresh({ access: "opaque-token-no-at" }), "opaque-token-no-at", "a non-email access token is still accepted")
   assert.equal(authRefresh({ key: "anonymous" }), "anonymous")
+})
+
+test("authRefresh falls through an EMPTY key to a populated refresh instead of reporting anonymous (R12)", () => {
+  // `key ?? refresh` treated "" as a present value: a record whose key was cleared (host rotation, a
+  // partial import) but whose refresh still held the token resolved to "" → the account looked
+  // anonymous and every Firestore tool demanded a re-login despite a valid token in the same record.
+  assert.equal(authRefresh({ key: "", refresh: "R-STILL-GOOD" }), "R-STILL-GOOD")
+  assert.equal(authRefresh({ key: "   ", refresh: "R-TRIMMED" }), "R-TRIMMED", "whitespace-only key is empty too")
+  assert.equal(authRefresh({ key: "", refresh: "", access: "a@b.c" }), "", "all empty → still anonymous")
+  assert.equal(authRefresh({ key: "", refresh: "" }), "")
+  assert.equal(authRefresh({ key: "K-WINS", refresh: "R-LOSES" }), "K-WINS", "a populated key still wins")
+})
+
+test("summarizeProfile keeps a genuine 0 weekly allowance and clamps a corrupt negative used (R12)", () => {
+  // `Number(raw.weeklyTokens) || WEEKLY_TOKENS` turned a reported 0 (revoked/blocked plan) into a full
+  // 50M allowance — the fabricated-reading class R8-1 already fixed for `used`.
+  const zero = summarizeProfile({ uid: "u", weeklyTokens: 0, used: 0 })
+  assert.equal(zero.weeklyTokens, 0)
+  assert.equal(zero.available, 0, "no allowance is advertised when the site reports none")
+  const absent = summarizeProfile({ uid: "u", used: 0 })
+  assert.equal(absent.weeklyTokens, WEEKLY_TOKENS, "an ABSENT weeklyTokens still falls back to the site default")
+  const junk = summarizeProfile({ uid: "u", weeklyTokens: "abc", used: 0 })
+  assert.equal(junk.weeklyTokens, WEEKLY_TOKENS, "a non-numeric value is not a reported allowance")
+  // A negative used (corrupt doc) produced a negative percentage → a negative bar in the card.
+  assert.equal(summarizeProfile({ uid: "u", weeklyTokens: 1000, used: -5 }).usedPct, 0)
+  assert.equal(summarizeProfile({ uid: "u", weeklyTokens: 1000, used: 5000 }).usedPct, 100, "still capped at 100")
 })
 
 test("withSession's 50s gate ACTUALLY aborts the underlying fetch — no orphan holding the claim lock (R6-P3)", async (t) => {

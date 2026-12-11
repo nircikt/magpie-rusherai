@@ -1,10 +1,29 @@
 # Changelog
 
+## 0.2.15
+
+### R12（第十二轮全面自检）实测修复项
+- **登录续期**：`authRefresh` 现在取 `key`/`refresh` 中第一个非空字符串，空 key 不再挡住有效 refresh；`access` 非字符串时不再被当成有效令牌。
+- **额度真实性**：`weeklyTokens: 0` 作为真实 0 保留（不再回退 50M 默认）；百分比钳制到 0–100；无额度账户的额度窗不再伪报 `used:0`/`limit`，改显示「站点未分配周额度」；`used` 字段未知时不伪造 0%，显示「已用未知」。
+- **邀请分页**：游标等于最后返回文档时如实报告 `truncated:true`、`nextCursor:null`，不再死循环；一批内游标文档只服务一次；`balanceInfo` 取 21 行、只在 `>20` 时标记截断（原来 20 行就误报）。
+- **签到滚存**：周重置只写 `{used:0,periodStart,updatedAt}`，不再回写 `weeklyTokens` 把站点真实额度覆盖成默认值。
+- **错误归一**：只有模型级 404（`model is unavailable` / `not available for free` 等精确短语）才映射 `model_unavailable`；路由/挑战页 404 归 502 可重试。额度耗尽补上空格写法（`quota exceeded` / `balance exhausted` / `out of credits`）→ 429 + Retry-After；402 同样按余额耗尽处理。
+- **转发器**：非流式正文预算耗尽改回 504 `upstream_timeout`（原 502「上游流为空」），与流式同口径；200+`text/html` 挑战页计入空回合冷却（原来直接返回、永不冷却）；客户端取消立即 abort 上游流（实测上游 socket 释放从 120009 ms → **7 ms**）；`GET /v1/models` 等非聊天请求零上游成本直接 404（原来会打 3 路真实聊天）。
+- **跨进程冷却**：空回合计数改为原子 tick 文件（每个空回合一个唯一文件），不再用「请求开始时读到的整份快照」覆盖写入。实测两个**并发**死回合：修复前 `emptyStreak=1 cooling=false`，修复后 `emptyStreak=0 cooling=true`，与顺序两次一致。
+- **自检强化**：`scripts/check.mjs` 增加显示名三处一致、`PROVIDER_NAME`、`usage.plan`/`signIn` 枚举、cardActions ≤4 且 id 合规、checkin outcome 枚举等断言；usage 检查改用每次唯一 refresh key，避开 60 s 磁盘缓存污染。
+
+### 文档订正
+- README：`toolcall` 从「不声明」改为「显式 `toolcall:false`」；上游 404 延迟表的「超时必须 ≥90 s」纠正为 50 s 硬预算；`remaining` 语义写明为未测目录模型；错误表补上游 Retry-After 透传与额度耗尽 200 信封；文件列表补 `src/errors.mjs`；测试计数 143 → 156；新增 `cursor` / `grace` 说明。
+- CHANGELOG 0.2.14：`invalid_request` 的时机从「任何 Firestore 读取之前」改为「扫描邀请流水之前」（登录态读取照常）。
+
+### 测试与自检
+- 新增 R12 回归：空 key 续期、真实 0 额度、usedPct 钳制、游标边界、20 行截断边界、滚存不覆盖 weeklyTokens、模型级/非模型级 404、空格版额度耗尽、流式与非流式超时同口径、挑战页计入冷却、非聊天请求路由、取消释放上游 socket。
+- `node --test tests/*.test.mjs`：**156/156 通过**；`node scripts/check.mjs`：**280/280 通过**。
 ## 0.2.14
 
 ### R11-1（P1）邀请续领：显式游标续页，0.2.13 的「再次 claim」是一句空话
 - 0.2.13 的 R10-3 披露了「单次读取上限 1000 条，剩余邀请请再次执行 claim 领取」，但**再次 claim 并不会读到第 1001 行**：每次 claim 都从首行开始扫描、封顶 1000 行，已领过的行被 `claimedRefs` 过滤成 `fresh=[]`，于是永远回「都已领过」，1001+ 的邀请永久不可达。审计实测（1500 行静态 ledger）：pass1 `claimed=1000`，pass2 `claimed=0` 且仍提示「再次 claim」。
-- 修复：`runQueryAll` 支持**显式续页**——新增入参 `cursorAfter` 与返回 `nextCursor`（= 最后一个实际返回文档的完整 `_name`，原样传回即从该文档之后继续，`startAt{values:[{referenceValue}],before:false}`，不跳行不重复）。`referral` 工具新增可选 `cursor` 参数（校验必须是本项目 `referrals/` 完整文档 name，否则 `invalid_request` 且在**任何 Firestore 读取之前**失败），`info`/`claim`（含 `fresh` 为空的分支）都回 `truncated` + `nextCursor` + 明确续页提示。
+- 修复：`runQueryAll` 支持**显式续页**——新增入参 `cursorAfter` 与返回 `nextCursor`（= 最后一个实际返回文档的完整 `_name`，原样传回即从该文档之后继续，`startAt{values:[{referenceValue}],before:false}`，不跳行不重复）。`referral` 工具新增可选 `cursor` 参数（校验必须是本项目 `referrals/` 完整文档 name，否则 `invalid_request` 且在**扫描邀请流水之前**失败（登录态读取仍按正常鉴权流程进行）），`info`/`claim`（含 `fresh` 为空的分支）都回 `truncated` + `nextCursor` + 明确续页提示。
 - 游标**不写入 profile**：新邀请可插入到 `__name__` 序的任意位置，落盘游标会跳过插入点之前的行；每次新扫描仍从首行开始，只有调用方显式续页才用游标。
 - 实测对照（`git show HEAD:src/firebase.mjs` 临时副本探针）：旧 pass2 `head=inv0`（重扫头部，1001+ 不可达）→ 新 pass2 `head=inv1000, hasInv1000=true`。
 

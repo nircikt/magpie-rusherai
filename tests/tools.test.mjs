@@ -204,6 +204,44 @@ test("runQueryAll stops on a short page and de-dupes a repeating backend instead
   assert.equal(all.length, 1, "de-duplicated across pages")
 })
 
+test("a backend that never advances hands back NO cursor instead of an unusable one (R12)", async () => {
+  // Before R12 a repeating FULL page returned nextCursor = the very document the scan had already
+  // reached. A caller obeying "continue with cursor=…" then re-read the same page forever with zero
+  // progress, and nothing in the result said the cursor was useless.
+  const name = "projects/x/databases/(default)/documents/referrals/a"
+  const fetchImpl = async () => new Response(JSON.stringify([
+    { document: { name, fields: toFirestore({ newUserUid: "a" }) } },
+    { document: { name, fields: toFirestore({ newUserUid: "a" }) } },
+  ]), { status: 200 })
+  const res = await runQueryAll({ collection: "referrals", field: "referrerUid", value: "h", idToken: "t", fetchImpl, pageSize: 2 })
+  assert.equal(res.rows.length, 1, "the repeat is de-duplicated")
+  assert.equal(res.truncated, true, "an unadvanceable scan is NOT a complete read")
+  assert.equal(res.nextCursor, null, "no cursor is offered when resuming cannot make progress")
+})
+
+test("a re-served boundary document still lets the scan advance (R12)", async () => {
+  // `startAt {values, before:false}` is the exclusive (startAfter) shape; a backend that served the
+  // cursor row INCLUSIVELY used to leave tail === cursor, stalling the walk at limit-1 new rows/page.
+  const full = "projects/x/databases/(default)/documents/referrals/"
+  const rows = Array.from({ length: 6 }, (_, i) => ({ name: `${full}r${i}`, uid: `u${i}` }))
+  let calls = 0
+  const fetchImpl = async (_url, init) => {
+    calls++
+    const body = JSON.parse(init.body)
+    const rejection = rejectUnknownFields(body)
+    if (rejection) return rejection
+    const cursor = readCursor(body)
+    // INCLUSIVE cursor: the page starts AT the cursor document, not after it.
+    const startIdx = cursor ? rows.findIndex((r) => r.name === cursor) : 0
+    const slice = rows.slice(startIdx, startIdx + body.structuredQuery.limit)
+    return new Response(JSON.stringify(slice.map((r) => ({ document: { name: r.name, fields: toFirestore({ newUserUid: r.uid }) } }))), { status: 200 })
+  }
+  const res = await runQueryAll({ collection: "referrals", field: "referrerUid", value: "h", idToken: "t", fetchImpl, pageSize: 2 })
+  assert.equal(res.rows.length, 6, "every row is reached even under inclusive-cursor semantics")
+  assert.equal(res.truncated, false)
+  assert.ok(calls <= 12)
+})
+
 test("runQueryAll flags a capped read instead of reporting it as complete (R10-3)", async () => {
   // 1500 rows with the default maxRows=1000: the reader must stop at the cap AND tell the caller.
   const full = "projects/aichat-1a829/databases/(default)/documents/"

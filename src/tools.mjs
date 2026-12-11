@@ -375,7 +375,11 @@ export async function checkinInfo(ctx = {}) {
     const now = Date.now()
     const summaryBefore = summarizeProfile(profile)
     if (summaryBefore.windowExpired) {
-      const fields = { used: 0, weeklyTokens: WEEKLY_TOKENS, periodStart: now, updatedAt: now }
+      // R12: the roll-over means "a new week starts", i.e. used→0 and periodStart→now. It used to also
+      // rewrite weeklyTokens to the 50M default, which would resurrect a site-reported 0 allowance
+      // (a blocked/revoked plan) into a full one — contradicting the honest 0 that summarizeProfile now
+      // keeps. The allowance is the SITE's number; the roll-over only resets consumption.
+      const fields = { used: 0, periodStart: now, updatedAt: now }
       await patchDoc({ path: `users/${uid}`, fields, idToken, fetchImpl, signal })
       const after = summarizeProfile({ ...profile, ...fields })
       return {
@@ -446,16 +450,19 @@ export async function balanceInfo(ctx = {}) {
     let referrals = []
     let invitesQueryError = null
     try {
-      referrals = await runQuery({ collection: "referrals", field: "referrerUid", value: uid, idToken, limit: 20, fetchImpl, signal })
+      // R12: ask for 21 to tell "exactly 20" from "more than 20". With limit:20 a ledger holding
+      // EXACTLY 20 invites was reported as truncated, so the card warned about hidden invitees that
+      // did not exist. Only a 21st row proves there is more.
+      referrals = await runQuery({ collection: "referrals", field: "referrerUid", value: uid, idToken, limit: 21, fetchImpl, signal })
     } catch (e) { invitesQueryError = String(e?.message ?? e) } // A6: failed read ≠ zero invites
     return {
       profile: summary,
       profileCreated: created,
       referralCode: summary.referralCode,
       referralLink: summary.referralCode ? `${SITE_ORIGIN}/?ref=${summary.referralCode}` : null,
-      invites: summary.referralCount ?? referrals.length, // B4: authoritative counter, not the limit:20-truncated row count
+      invites: summary.referralCount ?? referrals.length, // B4: authoritative counter, not the limit-truncated row count
       invitees: referrals.slice(0, 10).map((r) => ({ name: r.newUserName ?? "", at: r.createdAt ?? 0 })),
-      ...(referrals.length >= 20 ? { inviteesTruncated: true } : {}),
+      ...(referrals.length > 20 ? { inviteesTruncated: true } : {}),
       ...(invitesQueryError ? { invitesQueryError } : {}),
       weeklyResetInMs: summary.msUntilReset,
     }
@@ -469,7 +476,7 @@ export async function balanceInfo(ctx = {}) {
 // invitee cannot credit the inviter. `referrals/{id}` is create-only and its id must equal
 // the caller's uid. What stays possible, and what the site intends, is: the inviter claims
 // one bonus per recorded invitee from their own document. `claim` does exactly that.
-// R12: an explicit resume cursor for capped reads. The 0.2.13 claim re-read the ledger from the FIRST
+// R11: an explicit resume cursor for capped reads. The 0.2.13 claim re-read the ledger from the FIRST
 // row every time, so with >1000 invites rows 1001+ were permanently invisible — repeated claims only
 // re-scanned the same first 1000. pendingInvites now forwards `cursor` (a referrals document's full
 // name, from a previous nextCursor) into runQueryAll's initial cursorAfter and hands back the fresh
@@ -528,7 +535,7 @@ async function referralInfoAuthed({ code, action, cursor = "", ctx, session, opS
     throw err
   }
 
-  // R12: validate the continuation cursor before the ledger query. info and claim may resume a
+  // R11: validate the continuation cursor before the ledger query. info and claim may resume a
   // previously truncated scan; redeem never pages a ledger so a cursor there is meaningless.
   const prefix = "projects/aichat-1a829/databases/(default)/documents/referrals/"
   if (typeof cursor !== "string" || (cursor && (!cursor.startsWith(prefix) || !/^[^/\s]+$/.test(cursor.slice(prefix.length))))) {
@@ -559,7 +566,7 @@ async function referralInfoAuthed({ code, action, cursor = "", ctx, session, opS
         err.code = "upstream_error"
         throw err
       }
-      // R10-3 / R12: a capped read is not a complete read — say so, and say HOW to continue. A blind
+      // R10-3 / R11: a capped read is not a complete read — say so, and say HOW to continue. A blind
       // re-claim without the cursor re-scans the same first 1000 rows forever (rows 1001+ stay
       // invisible); the returned nextCursor is the only way past the cap.
       const continueHint = truncated && nextCursor
