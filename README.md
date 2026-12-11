@@ -159,7 +159,7 @@ src/errors.mjs       HTTP/错误码归一（404 仅模型级搁置、额度耗�
 src/firebase-key.mjs 站点公开的 Firebase Web API key（唯一持有处）
 ```
 
-## 八、验收记录（滚动维护，最新基线 0.2.18）
+## 八、验收记录（滚动维护，最新基线 0.2.19）
 
 | 步骤 | 命令 | 结果 |
 |---|---|---|
@@ -221,6 +221,11 @@ src/firebase-key.mjs 站点公开的 Firebase Web API key（唯一持有处）
 | **0.2.17 R14-7 peek 不再硬砍 10 s** | 首个内容帧 10.3 s、预算 20 s | `200` 且内容完整（旧版 10 s 硬上限 → 504 并反过来喂冷却） |
 | **0.2.17 上游真实状态（如实记录）** | 站点同构匿名报文，9 个模型各 1 次并行 + 先前 9 次串行 | **18/18 全 404**，耗时 53–63 s，`This model is unavailable for free…`；替代 slug 是站点占位文本 `the AI service/...`，非可用 id。**此刻上游免费容量对全部模型关闭，插件无法凭空造出 200**；本轮交付的是「不再自毁成功率」 |
 | **0.2.18 R14-8 默认竞速宽度 3→8** | 同一实测分布蒙特卡洛 12 h × 40 轮 | width 3：7.80%/回合、6.27 次成功/小时；width 5：13.10%、10.31；**width 8：20.06%、16.01** —— 相对 0.2.16 的 0.88 次/小时约 **×18**。墙钟成本不变（8 路并行在同一 50 s 预算内），上游实测容忍 30 并发 0×429 |
+| **0.2.18 真实聊天验收（唯一算数的口径）** | 网关 `POST http://127.0.0.1:3425/v1/chat/completions`，`model=rusherai/glm-5.2`，`max_tokens:32`，提示「Reply with exactly: OK」 | **HTTP 200，94877 ms，`choices[0].message.content = "OK"`** —— 装机版 0.2.18（`#51218e2`）经 magpie 网关拿到**真实回答**。同轮 `gpt-6-astra`/`sol` 在 170 s 客户端上限内未中（上游随机拒绝），符合 ~20%/回合的实测命中率 |
+| **0.2.18 网关重试链是助力不是缺陷** | `routing/2026-12-12.jsonl` tries | `429 fail=rate again=2000` 会重试 2–3 次，每次一个完整 50 s 回合 → **单个用户请求实际获得 2–3 轮 × 8 路 = 16–24 次上游机会**；本次成功正是落在重试链的第 2 跳（50 s + 45 s）。故**不要**用 creditWords 文案把 429 伪装成欠费去掐重试——那会同时掐掉这些额外机会 |
+| **0.2.19 R14-9 预算与网关撞车（致命）** | `routing/2026-12-12.jsonl`：`504 ms=50003` / `504 ms=50007`；插件 `DEADLINE_MS=50_000` | 插件预算与网关默认 1m patience **同时到点**，结构化诊断永远送不出去，回合被记成裸超时；而上游 200 的 TTFB **实测过 61 s**，50 s 预算把即将到达的答案亲手 abort。改为 **105 s**，并配套 `magpie provider set rusherai patience=2m` + `magpie provider first-token rusherai 110` |
+| **0.2.19 免费节点未暴露（直接病根）** | `magpie provider show rusherai` | **6 exposed of 9**，`sol / terra / glm-5.2` 标 `not picked` —— 用户在 magpie 里**点不到这三个免费节点**，而两次真实成功恰好都出自 `glm-5.2`。`magpie provider models rusherai +sol +terra +glm-5.2` → **9 exposed of 9** |
+| **0.2.19 真实聊天第二次达成** | 同网关口径，`rusherai/glm-5.2` | **HTTP 200，152089 ms，content `"OK"`**。两次成功耗时 **94.9 s / 152.1 s，全部远超原 50 s 预算** —— 这是 R14-9 的直接实证 |
 | 单元测试 | `node --test tests/*.test.mjs` | **170/170 通过**（含 R7-1..R7-9 + R8-1..R8-6 + R9-1..R9-3 + R10-1..R10-3 + R11/R12/R13 回归） |
 | 交付自检 | `node scripts/check.mjs` | **全部通过**（本轮 274 项；计数随根目录文件数浮动，不是固定基线） |
 

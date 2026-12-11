@@ -45,9 +45,13 @@ const MAX_RETRY_AFTER_S = 60
 // aborted and the real refusal is returned. Keeps the "one 200 in the batch wins" property
 // while cutting a fully-refused turn from ~50 s to ~first-404 + grace.
 const EARLY_EXIT_GRACE_MS = 3_000
-// Hosts give up on a probe at 60 s and then report "no answer"; answering first is what makes
-// the difference between a diagnosis and a shrug.
-const DEADLINE_MS = 50_000
+// R14-9: this used to be 50 s, which COLLIDED with the gateway's own default 1m patience: the gateway
+// judged 504 at ms=50003/50007 (routing log) at the exact moment our budget expired, so our structured
+// diagnosis never reached the caller and the turn was recorded as a bare timeout. Worse, upstream TTFB
+// has been MEASURED at 61 s for a 200 — a 50 s budget aborted answers that were about to arrive.
+// The budget must sit BELOW the provider's first-token window (set to 110 s) and ABOVE the measured
+// worst-case TTFB, so we always answer first with a real verdict instead of being cut off mid-flight.
+const DEADLINE_MS = 105_000
 const REFUSAL_TTL_MS = 10 * 60_000 // how long an observed upstream refusal stays quotable
 const CODES_TIMEOUT = "upstream_timeout"
 

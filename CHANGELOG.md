@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.2.19
+
+R14-9：**回合预算与网关 patience 撞车**，以及**三个免费节点从未被暴露**。这两条是「免费节点聊不通」最直接的病根，且都已用真实聊天验收。
+
+- **预算撞车（致命）**：`DEADLINE_MS` 原为 `50_000`，与 magpie 网关默认 **1m patience** 同时到点——路由日志实测 `504 ms=50003` / `504 ms=50007`，插件的结构化诊断永远送不出去，回合被记成裸超时。更要命的是上游 200 的首字节**实测过 61 s**（`TTFB_TIMEOUT_MS` 注释自证），50 s 预算把**即将到达的答案亲手 abort**。改为 **105 s**：低于 provider 的 first-token 窗口（110 s）、高于实测最坏 TTFB，保证插件总是先给出真实判定。
+- **配套网关设置**（无需重启 magpie）：`magpie provider set rusherai patience=2m`、`magpie provider first-token rusherai 110`。
+- **免费节点未暴露**：`magpie provider show rusherai` 显示 **6 exposed of 9**，`sol / terra / glm-5.2` 标 `not picked` —— 用户在 magpie 里根本点不到这三个免费节点。已 `magpie provider models rusherai +sol +terra +glm-5.2` → **9 exposed of 9**。
+- **真实聊天验收（两次）**：网关 `POST /v1/chat/completions`，`model=rusherai/glm-5.2`，提示「Reply with exactly: OK」→ **HTTP 200 / 94877 ms / `"OK"`**，第二次 **HTTP 200 / 152089 ms / `"OK"`**。两次耗时**全部远超原 50 s 预算**，是 R14-9 的直接实证。
+- **反直觉结论（已写进 README）**：网关对 `429 fail=rate` 的 `again=2000` 重试链**是助力**——每跳都是一个完整探测回合，单个用户请求因此获得 2–3 轮 × 8 路 = 16–24 次上游机会，两次成功都落在重试链的第 2/3 跳。**不要**用 creditWords 文案把 429 伪装成欠费去掐这条链。
+
+测试 170/170，自检 274/274。
+
 ## 0.2.18
 
 R14-8：**默认竞速宽度 3 → 8**。这是「到底能不能拿到一句回答」上最大的单一杠杆，且**不增加墙钟成本**——8 路是并行跑在同一个 50 s 预算里的。
