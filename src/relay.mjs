@@ -15,6 +15,9 @@
 // bytes reached the client (that would duplicate an answer), and no answer is ever invented.
 import { asApiError, errorResponseOf, ApiError } from "./errors.mjs"
 import { CHAT_ENDPOINT, DEFAULT_MODEL, isKnownModel, SITE_ORIGIN, WORKER_ORIGIN } from "./provider.mjs"
+import { readFileSync, writeFileSync, renameSync } from "node:fs"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
 
 const TTFB_TIMEOUT_MS = 90_000     // a 200 has been measured at 61 s; never judge before 90 s
 const IDLE_TIMEOUT_MS = 120_000    // max gap between two real data frames
@@ -328,23 +331,39 @@ export async function* sseEvents(res, signal) {
   }
 }
 
-// Closed-pool memory must survive the gateway re-booting the plugin factory per request: each
-// boot gets a fresh closure, so closure-local counters would never accumulate (the cooldown cache
-// — the biggest latency win — would be dead). Key it on globalThis by provider id so every relay
-// instance in this process shares one verdict (skill D4/D5). Tests inject a private `state`.
-const STATE_KEY = Symbol.for("magpie-rusherai.relay.state.v1")
-function sharedRelayState() {
-  const g = globalThis
-  if (!g[STATE_KEY]) g[STATE_KEY] = { emptyStreak: 0, cooldownUntil: 0, lastRefusal: null }
-  return g[STATE_KEY]
+// Closed-pool memory must survive the gateway spawning a FRESH plugin isolate/process per
+// request: closure-local counters reset every boot, and even globalThis is not shared across
+// isolates (measured live: 3rd turn still raced and 504'd). So the negative cache lives ON DISK
+// (skill D4 "跨实例负缓存落盘"), keyed by provider, shared by every relay instance on this machine.
+// Tests inject a private in-memory `state` to stay isolated and avoid touching the real file.
+const STATE_FILE = join(tmpdir(), "magpie-rusherai-relay-state.v1.json")
+const EMPTY_STATE = () => ({ emptyStreak: 0, cooldownUntil: 0, lastRefusal: null })
+// Under node:test, keep state in-process (resettable) so tests never touch the real hint file.
+const IS_TEST = !!process.env.NODE_TEST_CONTEXT
+let testState = EMPTY_STATE()
+export function __resetRelayState() { testState = EMPTY_STATE() }
+function loadDiskState() {
+  try {
+    const s = JSON.parse(readFileSync(STATE_FILE, "utf8"))
+    return { emptyStreak: Number(s.emptyStreak) || 0, cooldownUntil: Number(s.cooldownUntil) || 0, lastRefusal: s.lastRefusal ?? null }
+  } catch { return EMPTY_STATE() }
+}
+function saveDiskState(st) {
+  try {
+    const tmp = `${STATE_FILE}.${process.pid}.tmp`
+    writeFileSync(tmp, JSON.stringify(st), { mode: 0o600 })
+    renameSync(tmp, STATE_FILE) // atomic: concurrent isolates never read a half-written file
+  } catch { /* a failed hint write must never break the request */ }
 }
 
 export function createRelay({ fetchImpl, options = {}, state }) {
   // Closed-pool memory: when two turns in a row lose every race, the pool is not "unlucky",
   // it is shut, and racing six requests for 90 s per turn is worse than failing in ~45 s.
   // The cooldown keeps one request per round for a few minutes, then racing resumes.
-  const st = state ?? sharedRelayState()
   return async function relay(input, init) {
+    // Load fresh per request so this isolate sees verdicts written by other isolates.
+    const st = state ?? (IS_TEST ? testState : loadDiskState())
+    const persist = () => { if (!state && !IS_TEST) saveDiskState(st) }
     const req = parseRequestBody(init?.body)
     const model = isKnownModel(req.model) ? req.model : DEFAULT_MODEL
     const wantStream = req.stream !== false
@@ -386,13 +405,13 @@ export function createRelay({ fetchImpl, options = {}, state }) {
         await new Promise((r) => setTimeout(r, RETRY_DELAY_MS))
         continue
       }
-      if (raced.res) { res = raced.res; st.emptyStreak = 0; st.cooldownUntil = 0; break }
+      if (raced.res) { res = raced.res; st.emptyStreak = 0; st.cooldownUntil = 0; persist(); break }
       if (raced.timeout) { lastError = new ApiError(504, CODES_TIMEOUT, "upstream budget spent"); break }
       let payload
       try { payload = JSON.parse(raced.text) } catch { payload = { error: raced.text } }
       const apiError = asApiError(raced.status, payload)
       lastError = apiError
-      if (raced.status === 404) st.lastRefusal = { text: apiError.message, at: Date.now() }
+      if (raced.status === 404) { st.lastRefusal = { text: apiError.message, at: Date.now() }; persist() }
       // 404 is the pool's stochastic "not this time" (and 5xx a transient), so another round is
       // the same thing the site does when the user presses send again — never a fabricated answer.
       const retriable = raced.status >= 500 || raced.status === 404
@@ -407,6 +426,7 @@ export function createRelay({ fetchImpl, options = {}, state }) {
         // A transient server error is not evidence the pool is shut; don't let it feed the streak.
         st.emptyStreak = 0
       }
+      persist()
       return errorResponseOf(apiError)
     }
     if (!res) {

@@ -7,7 +7,7 @@
 - **测速延迟根治（P1）**：`raceUpstream` 此前在选出胜者后仍 `await Promise.all(全部)`，而宿主注入的 fetch ���**吞掉 AbortSignal**（陷阱 #91/#95）——被 abort 的兄弟请求不会 settle，导致 50 s 预算形同虚设、实际挂到内层 90 s。改为 `Promise.race([allDone, winner, deadline, grace])` **不再等待 Promise.all**，并把内层首字节超时按预算封顶（`min(TTFB, budget)`）。回归测试：`fetchImpl=()=>new Promise(()=>{})`（永久挂起）+ `deadline:800` → **<5 s 返回 504**（修复前挂 90 s）。
 - **提前退出宽限（grace，默认 3 s）**：首个真实拒绝到达后再等 3 s 看有没有 200，没有就立即 abort 其余在途请求并返回，不必等满 50 s。全 404 时排队中的兄弟请求被真正取消。
 - **冷却期即时应答**：进入 5 min 冷却且引用未过期时，直接返回缓存的 404（**0 s**），不再每回合烧请求；进入冷却即清零 emptyStreak，5xx 不再误累加空轮计数。
-- **冷却状态跨实例共享（#11，延迟根治关键）**：网关**每请求重启插件工厂**，闭包内的 emptyStreak/cooldownUntil/lastRefusal 每次归零 → 冷却缓存永不触发（实测第三回合仍 36 s）。改为挂 `globalThis`（按 provider 键控）使同进程所有 relay 实例共享一份判定；测试注入私有 state 隔离。回归��两个独立 relay 实例，A 烧两空轮建立冷却，B（全新闭包）**0 请求**命中缓存。
+- **冷却状态跨实例落盘（#11，延迟根治关键）**：网关**每请求新起插件 isolate/进程**，闭包计数每次归零，连 `globalThis` 也不跨 isolate 共享（实测第三回合仍重新竞速并 504，触发网关重试放大到 70 s）。改为把负缓存**落盘**（`os.tmpdir()` 下按 provider 键控的 JSON，原子 rename 写入，skill D4「跨实例负缓存落盘」），每请求新鲜读取，使本机所有 relay 实例共享一份判定；测试态（`NODE_TEST_CONTEXT`）改用进程内可重置 state，不碰真实文件。回归：两个独立 relay 实例，A 烧两空轮建立冷却，B（全新闭包）**0 请求**命中缓存。落盘后第三回合起 0 s 缓存应答，且超时也引用最近真实拒绝回 404（不再 504 触发网关重试）。
 - **流式空闲看门狗（C4）**：`sseEvents` 双 deadline——keepalive（`:` 行）只续 lastByte，真实 `data:` 才续 lastData；首字节后挂死能被空闲超时切断并 cancel reader。
 - **200 藏业务错误信封（A1）**：非流式 SSE 循环检测 `obj.error` → 归一为错误响应，不再把错误当正文吞。
 - **账号保留（A6/BUG#136）**：所有非 401/非会话失效错误带 `x-magpie-sign-in: kept`，模型级 404、502/504、429 不再误标账号失效。

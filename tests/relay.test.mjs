@@ -1,9 +1,10 @@
 import test, { beforeEach } from "node:test"
 import assert from "node:assert/strict"
-import { createRelay, extractText, extractUsage, buildUpstreamBody, normalizeContent, toUpstreamMessages, sseEvents } from "../src/relay.mjs"
+import { createRelay, extractText, extractUsage, buildUpstreamBody, normalizeContent, toUpstreamMessages, sseEvents, __resetRelayState } from "../src/relay.mjs"
 
-// Cooldown state lives on globalThis (shared across gateway re-boots); isolate each test.
-beforeEach(() => { delete globalThis[Symbol.for("magpie-rusherai.relay.state.v1")] })
+// Cooldown state is disk-backed in production (shared across gateway isolates); under node:test
+// it lives in-process — reset it before each test for isolation.
+beforeEach(() => { __resetRelayState() })
 
 const sse = (events) => events.map((e) => `data: ${typeof e === "string" ? e : JSON.stringify(e)}\n\n`).join("")
 
