@@ -384,7 +384,7 @@ export async function checkinInfo(ctx = {}) {
       const after = summarizeProfile({ ...profile, ...fields })
       return {
         outcome: "claimed",
-        message: `周额度已刷新：used 归零，本周可用 ${WEEKLY_TOKENS.toLocaleString("en-US")} tokens（另有奖励 ${after.bonusTokens.toLocaleString("en-US")}）`,
+        message: `周额度已刷新：used 归零，本周可用 ${after.weeklyTokens.toLocaleString("en-US")} tokens（另有奖励 ${after.bonusTokens.toLocaleString("en-US")}）`,
         profile: after,
         rolledOver: true,
       }
@@ -393,7 +393,8 @@ export async function checkinInfo(ctx = {}) {
       outcome: created ? "created" : "already",
       message: created
         ? "账号档案已初始化（50M tokens/周窗口从此刻开始）"
-        : `周窗口内：剩余 ${summaryBefore.available.toLocaleString("en-US")} tokens，${formatHours(summaryBefore.msUntilReset)} 后自动刷新`,
+        // R13-D10: use weeklyLeft (not available which includes bonus) for the weekly-window wording.
+        : `周窗口内：剩余 ${summaryBefore.weeklyLeft.toLocaleString("en-US")} tokens${summaryBefore.bonusTokens > 0 ? `（另有奖励 ${summaryBefore.bonusTokens.toLocaleString("en-US")}）` : ""}，${formatHours(summaryBefore.msUntilReset)} 后自动刷新`,
       profile: summaryBefore,
       rolledOver: false,
     }
@@ -426,7 +427,9 @@ export async function checkinAndClaim(ctx = {}) {
   // R8-2: a malformed period would make `new Date(...).toISOString()` throw RangeError and turn a
   // successful check-in into a `failed` outcome. Omit the key instead.
   const until = isoDateOrNull(periodEnds) ?? undefined
-  const outcome = checkin.rolledOver || claimed > 0 ? "claimed" : "done"
+  // R13-D9: contract §P4 requires outcome:"failed" when any sub-action fails. The roll-over is
+  // already persisted (idempotent), so the host retrying hits the "already" fast-path next time.
+  const outcome = claimError ? "failed" : (checkin.rolledOver || claimed > 0 ? "claimed" : "done")
   const parts = [checkin.message]
   if (claimed > 0) parts.push(`自动领取 ${claimed} 个邀请奖励 +${credit.toLocaleString("en-US")} tokens`)
   else if (claimError) parts.push(`邀请自动领取跳过：${claimError}`)
@@ -462,7 +465,8 @@ export async function balanceInfo(ctx = {}) {
       referralLink: summary.referralCode ? `${SITE_ORIGIN}/?ref=${summary.referralCode}` : null,
       invites: summary.referralCount ?? referrals.length, // B4: authoritative counter, not the limit-truncated row count
       invitees: referrals.slice(0, 10).map((r) => ({ name: r.newUserName ?? "", at: r.createdAt ?? 0 })),
-      ...(referrals.length > 20 ? { inviteesTruncated: true } : {}),
+      // R13-D2-data: threshold must match the slice limit, not the query limit.
+      ...(referrals.length > 10 ? { inviteesTruncated: true } : {}),
       ...(invitesQueryError ? { invitesQueryError } : {}),
       weeklyResetInMs: summary.msUntilReset,
     }

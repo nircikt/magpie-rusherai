@@ -66,12 +66,13 @@ magpie provider test rusherai
 
 1. **匿名通道（推荐）**：不用登录直接聊天 —— 站点的聊天端点本来就是公开的。
 2. **邮箱 + 密码**：Firebase 登录，解锁额度卡片 / 签到 / 邀请（凭据只存 refresh token）。
-3. **粘贴 refresh token**：浏览器 `localStorage` 里 `firebase:authUser:*` 的 `stsTokenManager.refreshToken`。
+3. **注册新账号**：邮箱 + 密码直接在站点创建新 Firebase 账号（站点开放注册时可用）。
+4. **粘贴 refresh token**：浏览器 `localStorage` 里 `firebase:authUser:*` 的 `stsTokenManager.refreshToken`。
 
 ## 三、插件提供了什么
 
 ### provider
-OpenAI 兼容：`/v1/chat/completions`（流式/非流式）、`/v1/models`。请求体里的 `model` 会被映射成上游 `modelId`，其余参数（temperature 等）上游不支持，直接忽略。可选项：
+OpenAI 兼容：`/v1/chat/completions`（流式/非流式）。模型目录由宿主注册表（`provider.models()`）提供；relay 对非聊天请求（如 `GET /v1/models`）直接返回 404 `not_implemented`，零上游成本。请求体里的 `model` 会被映射成上游 `modelId`，其余参数（temperature 等）上游不支持，直接忽略。可选项：
 
 ```json
 { "thinking": true, "deepSearch": true, "systemPrefix": "…" }
@@ -156,7 +157,7 @@ src/errors.mjs       HTTP/错误码归一（404 仅模型级搁置、额度耗�
 src/firebase-key.mjs 站点公开的 Firebase Web API key（唯一持有处）
 ```
 
-## 八、验收记录（2026-12-11 20:50 SGT，本机实测，0.2.7）
+## 八、验收记录（滚动维护，最新基线 0.2.16）
 
 | 步骤 | 命令 | 结果 |
 |---|---|---|

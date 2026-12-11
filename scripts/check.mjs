@@ -161,18 +161,27 @@ check(PROVIDER_NAME === "RusherAI", `PROVIDER_NAME 与显示名一致（${PROVID
   for (const name of ["status", "models", "checkin", "balance", "referral"]) {
     check(typeof hooks.tool?.[name]?.execute === "function", `工具 ${name} 存在且有 execute`)
     check(hooks.tool?.[name]?.args?.type === "object" && hooks.tool?.[name]?.args?.additionalProperties === false, `工具 ${name} args 是闭合 JSON Schema`)
+  }
 
-  // R12: host-contract assertions on the ACTUAL usage-card result (plan/signIn/actions live there,
+  // R12/R13: host-contract assertions on the ACTUAL usage-card result (plan/signIn/actions live there,
   // not on the hook object — asserting hooks.agent.plan would test a field that never existed).
+  // R13-D5: moved OUT of the tool for-loop so each runs exactly once.
   check(typeof uR6.plan === "string" && uR6.plan.length > 0, `usage.plan 非空（${uR6.plan}）`)
   check(uR6.signIn === undefined || ["kept","expired"].includes(uR6.signIn), `usage.signIn 是宿主枚举（${uR6.signIn}）`)
   const idxSrc = readFileSync(join(root, "index.mjs"), "utf8")
   const cardBlock = /const CARD_ACTIONS = \[([\s\S]*?)\n\]/.exec(idxSrc)?.[1] ?? ""
   const cardIds = [...cardBlock.matchAll(/id:\s*"([^"]+)"/g)].map((m) => m[1])
   check(cardIds.length > 0 && cardIds.length <= 4 && cardIds.every((id) => /^[a-z0-9_-]{1,40}$/.test(id)), `cardActions ≤4 且 id 合规（${cardIds.join(",")}）`)
-  const outcomeSrc = readFileSync(join(root, "index.mjs"), "utf8") + readFileSync(join(root, "src/tools.mjs"), "utf8")
-  const outcomes = [...outcomeSrc.matchAll(/outcome:\s*"([a-z_]+)"/g)].map((m) => m[1])
-  check(outcomes.length > 0 && outcomes.every((o) => ["claimed","done","failed","inactive","created","already"].includes(o)), `checkin.outcome 只用宿主可判别枚举（${[...new Set(outcomes)].join(",")}）`)
+  // R13-D3: only scan the auth.checkin mapping layer in index.mjs (where outcome is mapped to the
+  // host enum), NOT tools.mjs where internal tool outcomes (created/already) are valid but irrelevant.
+  // Use the host's actual six-value enum per contract.md §P4.
+  const checkinOutcomes = [...idxSrc.matchAll(/outcome:\s*"([a-z_]+)"/g)].map((m) => m[1])
+  const HOST_CHECKIN_OUTCOMES = ["claimed","done","ineligible","inactive","captcha","failed"]
+  check(checkinOutcomes.length > 0 && checkinOutcomes.every((o) => HOST_CHECKIN_OUTCOMES.includes(o)), `checkin.outcome 只用宿主可判别枚举（${[...new Set(checkinOutcomes)].join(",")}）`)
+  // R13-D4: verify every declared cardAction id has a handler in auth.action that does NOT return "未知".
+  for (const cid of cardIds) {
+    const actionResult = await hooks.auth.action(async () => null, "rusherai", { id: cid }).catch(() => ({ message: "THREW" }))
+    check(!String(actionResult?.message ?? "").startsWith("未知卡片动作"), `cardAction handler 覆盖 id=${cid}`)
   }
 } catch (error) {
   problems.push(`动态 import / 行为自检失败：${error?.message ?? error}`)

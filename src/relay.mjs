@@ -443,16 +443,19 @@ export function createRelay({ fetchImpl, options = {}, state }) {
     // completion for ANY input: a `GET /v1/models` (or any non-chat probe) became a real chat turn —
     // three upstream races and up to 50 s of budget — and answered with a chat.completion body.
     // Only /chat/completions is served here; the model directory comes from provider.models().
+    // R13-S7: also handle Request objects (input.url / input.method) and relative paths that
+    // would make `new URL(String(input))` throw and silently fall through to the old permissive path.
     try {
-      const reqUrl = new URL(String(input ?? ""))
-      const method = String(init?.method ?? "POST").toUpperCase()
+      const rawUrl = typeof input === "object" && input !== null && typeof input.url === "string" ? input.url : String(input ?? "")
+      const reqUrl = rawUrl.startsWith("/") || rawUrl.startsWith("http") ? new URL(rawUrl, "http://localhost") : new URL(rawUrl)
+      const method = String(init?.method ?? (typeof input === "object" && input?.method ? input.method : "POST")).toUpperCase()
       const path = reqUrl.pathname.replace(/\/+$/, "")
       if (method === "GET" || method === "HEAD" || path.endsWith("/models")) {
         return new Response(JSON.stringify({
           error: { message: "RusherAI 插件只提供 /chat/completions（模型目录由宿主注册表提供）", type: "api_error", code: "not_implemented", status: 404 },
         }), { status: 404, headers: { "content-type": "application/json", "x-magpie-sign-in": "kept" } })
       }
-    } catch { /* a non-URL input keeps the old permissive behaviour */ }
+    } catch { /* a truly unparseable input keeps the old permissive behaviour */ }
     // Load fresh per request so this isolate sees verdicts written by other isolates.
     const st = state ?? (IS_TEST ? testState : loadDiskState())
     const persist = () => { if (!state && !IS_TEST) saveDiskState(st) }
@@ -528,6 +531,9 @@ export function createRelay({ fetchImpl, options = {}, state }) {
         const streak = countTicks()
         const disk = loadDiskState()
         if (!st.lastRefusal && disk.lastRefusal) st.lastRefusal = disk.lastRefusal
+        // R13-D1: another isolate may have established cooldown between our request start and now.
+        // Adopt the disk's cooldown so a stale snapshot never overwrites a live one back to 0.
+        if (disk.cooldownUntil > Date.now()) st.cooldownUntil = Math.max(st.cooldownUntil, disk.cooldownUntil)
         if (streak >= 2) { st.cooldownUntil = Date.now() + COOLDOWN_MS; clearTicks(); st.emptyStreak = 0 }
         else st.emptyStreak = streak
         persist()
@@ -574,6 +580,9 @@ export function createRelay({ fetchImpl, options = {}, state }) {
       } else if (raced.status >= 500) {
         // A transient server error is not evidence the pool is shut; don't let it feed the streak.
         st.emptyStreak = 0
+        // R13-D3: production ticks were not cleared here, so dead→5xx→dead left the first tick alive
+        // and the third one pushed count to 2 → spurious cooldown. Align with test-mode semantics.
+        if (!state && !IS_TEST) clearTicks()
         persist()
       } else persist()
       return errorResponseOf(apiError)
@@ -693,6 +702,8 @@ export function createRelay({ fetchImpl, options = {}, state }) {
       let usage = null
       let errRes = null
       let truncated = false
+      // R13-D4: capture the upstream's real finish_reason for the non-stream aggregation path too.
+      let upstreamFinishReason = null
       // The race budget covers TTFB; aggregating the whole body for a non-stream answer must also
       // stay inside the turn budget, or a slow drip could outlive the host probe window (P2-4).
       const bodyCtrl = new AbortController()
@@ -703,6 +714,8 @@ export function createRelay({ fetchImpl, options = {}, state }) {
           let obj
           try { obj = JSON.parse(payload) } catch { continue }
           usage = extractUsage(obj) ?? usage
+          const fr = obj?.choices?.[0]?.finish_reason ?? obj?.choices?.[0]?.delta?.finish_reason
+          if (typeof fr === "string" && fr) upstreamFinishReason = fr
           const text = extractText(obj)
           if (text) { content += text; continue }
           // A 200 SSE error envelope carries no content; surface its real reason instead of
@@ -728,7 +741,9 @@ export function createRelay({ fetchImpl, options = {}, state }) {
       if (!content && truncated) { noteEmpty(); return errorResponseOf(new ApiError(504, CODES_TIMEOUT, "上游流正文读取超时（预算耗尽）")) }
       if (!content) { noteEmpty(); return errorResponseOf(new ApiError(502, "upstream_error", "上游流为空")) } // R7-5
       noteContent() // R7-5
-      return openAiJson({ id, model, content, usage: usage ?? estimateUsage(upstreamBody.messages, content), created, finishReason: truncated ? "length" : "stop", truncated })
+      // R13-D4: prefer the upstream's own finish_reason; fall back to local truncation detection, then "stop".
+      const finishReason = upstreamFinishReason || (truncated ? "length" : "stop")
+      return openAiJson({ id, model, content, usage: usage ?? estimateUsage(upstreamBody.messages, content), created, finishReason, truncated: truncated || upstreamFinishReason === "length" })
     }
 
     // Streaming: peek the FIRST informative data frame before committing to a 200 SSE response. An
@@ -753,6 +768,8 @@ export function createRelay({ fetchImpl, options = {}, state }) {
     let peekTimedOut = false
     let peekTimer = setTimeout(() => { peekTimedOut = true; peekCtrl.abort(new Error("peek budget")) }, peekBudget)
     let firstObj = null
+    // R13-S6: cache usage from frames skipped during peek (e.g. usage-only before content).
+    let peekCachedUsage = null
     try {
       while (true) {
         const { value, done } = await events.next()
@@ -760,7 +777,12 @@ export function createRelay({ fetchImpl, options = {}, state }) {
         let obj
         try { obj = JSON.parse(value) } catch { continue }
         const errText = typeof obj?.error === "string" ? obj.error : obj?.error?.message
-        if (!extractText(obj) && !errText) continue // no verdict yet — keep peeking
+        if (!extractText(obj) && !errText) {
+          // Not a verdict frame yet, but it may carry real usage data — cache it so the
+          // downstream emit loop doesn't have to rely on estimateUsage.
+          peekCachedUsage = extractUsage(obj) ?? peekCachedUsage
+          continue // no verdict yet — keep peeking
+        }
         firstObj = obj
         break
       }
@@ -802,10 +824,16 @@ export function createRelay({ fetchImpl, options = {}, state }) {
     const stream = new ReadableStream({
       async start(controller) {
         const enc = new TextEncoder()
-        let usage = null
+        // R13-S6: seed usage from any frames the peek loop skipped over.
+        let usage = peekCachedUsage ?? null
         let producedText = ""
+        // R13-D4: capture the upstream's real finish_reason instead of always reporting "stop".
+        let upstreamFinishReason = null
         const emit = (obj) => {
           usage = extractUsage(obj) ?? usage
+          // Extract finish_reason from any choice that carries one (typically the last frame).
+          const fr = obj?.choices?.[0]?.finish_reason ?? obj?.choices?.[0]?.delta?.finish_reason
+          if (typeof fr === "string" && fr) upstreamFinishReason = fr
           const text = extractText(obj)
           if (!text) {
             const errText = typeof obj?.error === "string" ? obj.error : obj?.error?.message
@@ -826,9 +854,10 @@ export function createRelay({ fetchImpl, options = {}, state }) {
             emit(obj)
           }
           const finalUsage = usage ?? estimateUsage(upstreamBody.messages, producedText)
+          const finishReason = upstreamFinishReason || "stop"
           controller.enqueue(enc.encode(sseChunk({
             id, object: "chat.completion.chunk", created, model,
-            choices: [{ index: 0, delta: {}, finish_reason: "stop" }],
+            choices: [{ index: 0, delta: {}, finish_reason: finishReason }],
             ...(finalUsage ? { usage: finalUsage } : {}),
           })))
           controller.enqueue(enc.encode("data: [DONE]\n\n"))
@@ -839,6 +868,11 @@ export function createRelay({ fetchImpl, options = {}, state }) {
           const message = String(error?.message ?? error)
           try { controller.enqueue(enc.encode(sseChunk({ error: { message, type: "api_error", code: error?.code ?? "upstream_error" } }))) } catch { /* cancelled */ }
           try { controller.close() } catch { /* ignore */ }
+          // R13-D2: a mid-stream error frame thrown by emit() lands here while the sseEvents generator
+          // is suspended at yield. Without return(), its finally (reader.cancel()) never runs and the
+          // upstream socket leaks until GC. Align with the cancel() path at line ~849.
+          try { streamCtrl.abort(new Error("mid-stream error")) } catch { /* already aborted */ }
+          events.return?.().catch?.(() => {})
         }
       },
       // R12: trip the stream controller FIRST so a pending read() rejects and the generator's finally

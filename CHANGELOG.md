@@ -1,5 +1,31 @@
 # Changelog
 
+## 0.2.16
+
+R13 审计修复（3 个子智能体并行审计，13 条确证缺陷 + 3 条存疑提升为修复）：
+
+**relay 层（7 项）：**
+1. 并发空回合抹掉冷却：`noteEmpty` 生产分支 persist 前采纳磁盘 `cooldownUntil`，防止陈旧快照覆盖其他 isolate 建立的冷却（R12 tick 机制残留回归）
+2. 流式中途错误帧泄漏上游 socket：`start()` catch 补 `streamCtrl.abort()` + `events.return()`，与 cancel 路径对齐
+3. 5xx 不打断磁盘 tick 连击：生产路径 5xx 分支补 `clearTicks()`，统一测试/生产语义
+4. `finish_reason` 一律报 stop：流式与非流式均提取上游 `choices[0].finish_reason`，保留 length/content_filter 等真实值
+5. CREDIT/BROKE 正则补空格拼写限流文案：`rate limit exceeded`/`insufficient quota`/`exceeded your current quota` 等映射 429+Retry-After
+6. peek 跳过时缓存 usage：避免 usage-only 帧出现在首帧内容之前时被丢弃
+7. Request 对象/相对路径绕过路由守卫：路由分发同时处理 `input.url`/`input.method` 与相对路径
+
+**数据层（3 项）：**
+8. 签到滚存 message 硬编码 50M：改用 `after.weeklyTokens` 反映站点真实额度
+9. 签到子项失败仍报 claimed：按契约任一子项失败 outcome 置 failed
+10. 窗口内签到文案把奖励算进周额度：用 `weeklyLeft` 替代 `available`
+11. balanceInfo 截断阈值与 slice 上限脱钩：`inviteesTruncated` 阈值从 >20 改为 >10 匹配 slice(0,10)
+
+**契约/自检层（3 项）：**
+12. check.mjs outcome 枚举改宿主六值 + 只扫 index.mjs 映射层 + 运行时 cardAction handler 覆盖断言
+13. check.mjs 注入 NODE_TEST_CONTEXT 隔离生产共享 tmp 缓存
+14. README 文档漂移修复：/v1/models 说明、登录方式补第 4 种、版本头/自检计数更新
+
+测试：156/156 pass；自检：~284 项全通过。
+
 ## 0.2.15
 
 ### R12（第十二轮全面自检）实测修复项

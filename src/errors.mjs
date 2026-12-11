@@ -42,8 +42,11 @@ const AUTH_FAIL = /invalid_token|invalid_grant|invalid_id_token|unauthorized|tok
 // "balance exhausted") in a 200 envelope. Only the underscore spellings were recognised, so those
 // messages fell through to `invalid_request` → errorResponse turned them into a 502 with NO
 // Retry-After — the host then retried an already exhausted pool instead of failing over.
-const CREDIT = /quota_exceeded|quota\s+exceeded|quota\s+exhausted|rate_limit|too many requests|insufficient_(?:balance|credit|quota)|balance\s+exhausted|credit\s+exhausted|out\s+of\s+credits|余额不足|额度不足|次数用完/i
-const BROKE = /insufficient_(?:balance|credit|quota)|quota_exceeded|quota\s+exceeded|quota\s+exhausted|balance\s+exhausted|credit\s+exhausted|out\s+of\s+credits|余额不足|额度不足|次数用完/i
+// R13-S5: add space-separated rate-limit variants ("rate limit exceeded", "rate limited",
+// "insufficient quota", "exceeded your current quota") so they map to 429 + Retry-After
+// instead of falling through to 502 transport-error retries.
+const CREDIT = /quota_exceeded|quota\s+exceeded|quota\s+exhausted|rate_limit|rate\s*limit(?:ed|\s+exceeded)?|too many requests|insufficient[_ ](?:balance|credit|quota)|balance\s+exhausted|credit\s+exhausted|out\s+of\s+credits|exceeded\s+your\s+current\s+quota|余额不足|额度不足|次数用完/i
+const BROKE = /insufficient[_ ](?:balance|credit|quota)|quota_exceeded|quota\s+exceeded|quota\s+exhausted|balance\s+exhausted|credit\s+exhausted|out\s+of\s+credits|exceeded\s+your\s+current\s+quota|余额不足|额度不足|次数用完/i
 
 export function asApiError(status, payload) {
   const code = String(payload?.code ?? payload?.error?.code ?? payload?.error_code ?? "")
