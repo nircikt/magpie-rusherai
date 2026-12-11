@@ -1,6 +1,9 @@
-import test from "node:test"
+import test, { beforeEach } from "node:test"
 import assert from "node:assert/strict"
 import { createRelay, extractText, extractUsage, buildUpstreamBody, normalizeContent, toUpstreamMessages, sseEvents } from "../src/relay.mjs"
+
+// Cooldown state lives on globalThis (shared across gateway re-boots); isolate each test.
+beforeEach(() => { delete globalThis[Symbol.for("magpie-rusherai.relay.state.v1")] })
 
 const sse = (events) => events.map((e) => `data: ${typeof e === "string" ? e : JSON.stringify(e)}\n\n`).join("")
 
@@ -249,6 +252,23 @@ test("a shut pool cools down with an instant cached verdict: two empty turns, th
   const cached = await relay("https://x/v1/chat/completions", init)
   assert.equal(cached.status, 404)
   assert.equal(calls, 6)
+  assert.match((await cached.json()).error.message, /冷却中/)
+})
+
+test("cooldown survives a gateway re-boot: a fresh relay instance inherits the shared verdict (#11)", async () => {
+  let calls = 0
+  const fetchImpl = async () => { calls++; return jsonRes({ error: "This model is unavailable for free. use this slug instead: a/b" }, 404)() }
+  const init = chatInit({ model: "gpt-6-astra", messages: [{ role: "user", content: "hi" }] })
+  // Instance A (first gateway boot) burns two empty turns -> establishes cooldown on globalThis.
+  const a = createRelay({ fetchImpl })
+  await a("https://x/v1/chat/completions", init)
+  await a("https://x/v1/chat/completions", init)
+  assert.equal(calls, 6)
+  // Instance B (a brand-new factory boot, fresh closure) must answer from the shared cache, 0 requests.
+  const b = createRelay({ fetchImpl })
+  const cached = await b("https://x/v1/chat/completions", init)
+  assert.equal(cached.status, 404)
+  assert.equal(calls, 6, "re-booted instance must not re-ask upstream")
   assert.match((await cached.json()).error.message, /冷却中/)
 })
 

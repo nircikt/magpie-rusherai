@@ -328,15 +328,22 @@ export async function* sseEvents(res, signal) {
   }
 }
 
-export function createRelay({ fetchImpl, options = {} }) {
+// Closed-pool memory must survive the gateway re-booting the plugin factory per request: each
+// boot gets a fresh closure, so closure-local counters would never accumulate (the cooldown cache
+// — the biggest latency win — would be dead). Key it on globalThis by provider id so every relay
+// instance in this process shares one verdict (skill D4/D5). Tests inject a private `state`.
+const STATE_KEY = Symbol.for("magpie-rusherai.relay.state.v1")
+function sharedRelayState() {
+  const g = globalThis
+  if (!g[STATE_KEY]) g[STATE_KEY] = { emptyStreak: 0, cooldownUntil: 0, lastRefusal: null }
+  return g[STATE_KEY]
+}
+
+export function createRelay({ fetchImpl, options = {}, state }) {
   // Closed-pool memory: when two turns in a row lose every race, the pool is not "unlucky",
   // it is shut, and racing six requests for 90 s per turn is worse than failing in ~45 s.
   // The cooldown keeps one request per round for a few minutes, then racing resumes.
-  let emptyStreak = 0
-  let cooldownUntil = 0
-  // Last refusal seen from upstream, kept so a turn that dies on the deadline can still say what
-  // the pool said a moment ago instead of the useless "no answer".
-  let lastRefusal = null
+  const st = state ?? sharedRelayState()
   return async function relay(input, init) {
     const req = parseRequestBody(init?.body)
     const model = isKnownModel(req.model) ? req.model : DEFAULT_MODEL
@@ -348,15 +355,15 @@ export function createRelay({ fetchImpl, options = {} }) {
       systemPrefix: typeof options.systemPrefix === "string" ? options.systemPrefix : "",
     })
 
-    const cooling = Date.now() < cooldownUntil
+    const cooling = Date.now() < st.cooldownUntil
     // Eager verdict for a known-shut pool: the last refusal is real and recent, so repeating a
     // 45 s queue wait to learn the same thing is the definition of wasted latency. The quote
     // carries its timestamp, and new requests still refresh cooldown, so a recovering pool is
     // picked up within COOLDOWN_MS — no fabricated availability, just no pointless re-ask.
-    const freshRefusal = lastRefusal && Date.now() - lastRefusal.at < REFUSAL_TTL_MS ? lastRefusal : null
+    const freshRefusal = st.lastRefusal && Date.now() - st.lastRefusal.at < REFUSAL_TTL_MS ? st.lastRefusal : null
     if (cooling && freshRefusal) {
       return errorResponseOf(new ApiError(404, "model_unavailable",
-        `RusherAI: 免费池近期持续拒绝，冷却中（约 ${Math.ceil((cooldownUntil - Date.now()) / 1000)} s 后重试）。最近一次真实拒绝（${new Date(freshRefusal.at).toISOString()}）：${freshRefusal.text}`))
+        `RusherAI: 免费池近期持续拒绝，冷却中（约 ${Math.ceil((st.cooldownUntil - Date.now()) / 1000)} s 后重试）。最近一次真实拒绝（${new Date(freshRefusal.at).toISOString()}）：${freshRefusal.text}`))
     }
     const raceWidth = cooling ? 1 : Math.min(4, Math.max(1, Number(options.race) || RACE_WIDTH))
     const raceRounds = cooling ? 1 : Math.min(3, Math.max(1, Number(options.rounds) || RACE_ROUNDS))
@@ -379,13 +386,13 @@ export function createRelay({ fetchImpl, options = {} }) {
         await new Promise((r) => setTimeout(r, RETRY_DELAY_MS))
         continue
       }
-      if (raced.res) { res = raced.res; emptyStreak = 0; cooldownUntil = 0; break }
+      if (raced.res) { res = raced.res; st.emptyStreak = 0; st.cooldownUntil = 0; break }
       if (raced.timeout) { lastError = new ApiError(504, CODES_TIMEOUT, "upstream budget spent"); break }
       let payload
       try { payload = JSON.parse(raced.text) } catch { payload = { error: raced.text } }
       const apiError = asApiError(raced.status, payload)
       lastError = apiError
-      if (raced.status === 404) lastRefusal = { text: apiError.message, at: Date.now() }
+      if (raced.status === 404) st.lastRefusal = { text: apiError.message, at: Date.now() }
       // 404 is the pool's stochastic "not this time" (and 5xx a transient), so another round is
       // the same thing the site does when the user presses send again — never a fabricated answer.
       const retriable = raced.status >= 500 || raced.status === 404
@@ -394,21 +401,21 @@ export function createRelay({ fetchImpl, options = {} }) {
         continue
       }
       if (raced.status === 404 && !cooling) {
-        emptyStreak += 1
-        if (emptyStreak >= 2) { cooldownUntil = Date.now() + COOLDOWN_MS; emptyStreak = 0 }
+        st.emptyStreak += 1
+        if (st.emptyStreak >= 2) { st.cooldownUntil = Date.now() + COOLDOWN_MS; st.emptyStreak = 0 }
       } else if (raced.status >= 500) {
         // A transient server error is not evidence the pool is shut; don't let it feed the streak.
-        emptyStreak = 0
+        st.emptyStreak = 0
       }
       return errorResponseOf(apiError)
     }
     if (!res) {
       // Nothing came back in time. Report the deadline, and attach the last real upstream
       // refusal (with its timestamp) so the caller learns why instead of "no answer".
-      const fresh = lastRefusal && Date.now() - lastRefusal.at < REFUSAL_TTL_MS
+      const fresh = st.lastRefusal && Date.now() - st.lastRefusal.at < REFUSAL_TTL_MS
       const seconds = Math.round(budgetMs / 1000)
       const message = fresh
-        ? `RusherAI: ${seconds} s 内上游没有应答（免费池会排队）。最近一次真实拒绝（${new Date(lastRefusal.at).toISOString()}）：${lastRefusal.text}`
+        ? `RusherAI: ${seconds} s 内上游没有应答（免费池会排队）。最近一次真实拒绝（${new Date(st.lastRefusal.at).toISOString()}）：${st.lastRefusal.text}`
         : `RusherAI: ${seconds} s 内上游没有应答，也没有可引用的最近拒绝记录。`
       return errorResponseOf(new ApiError(fresh ? 404 : 504, fresh ? "model_unavailable" : CODES_TIMEOUT, message))
     }
