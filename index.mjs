@@ -18,7 +18,7 @@
 import { createRequire } from "node:module"
 import { BASE, CHAT_ENDPOINT, DEFAULT_MODEL, ICON, MODEL_IDS, PROVIDER, PROVIDER_NAME, SITE_ORIGIN, WORKER_ORIGIN, modelsForConfig, modelsForProvider } from "./src/provider.mjs"
 import { createRelay, USER_AGENT } from "./src/relay.mjs"
-import { WEEKLY_TOKENS, WEEK_MS, authRefresh, cachedSession, signInWithPassword, signUpWithPassword, lookupAccount, summarizeProfile, refreshSession, usageCacheGet, usageCacheSet, isTerminalAuthError, invalidateSession } from "./src/firebase.mjs"
+import { WEEKLY_TOKENS, WEEK_MS, authRefresh, cachedSession, signInWithPassword, signUpWithPassword, lookupAccount, summarizeProfile, refreshSession, usageCacheGet, usageCacheSet, isTerminalAuthError, invalidateSession, isoDateOrNull } from "./src/firebase.mjs"
 import { balanceInfo, checkinInfo, checkinAndClaim, ensureProfile, modelsInfo, referralInfo, saveAccount, statusInfo } from "./src/tools.mjs"
 
 const VERSION = createRequire(import.meta.url)("./package.json").version
@@ -441,11 +441,18 @@ function windowsFrom(raw) {
   // Reflect the rolled-over state (0% used, full weekly remaining) instead of last week's usage.
   const expired = s.windowExpired
   const weeklyLeft = expired ? s.weeklyTokens : s.weeklyLeft
+  // R8-2: build the reset stamp through isoDateOrNull so a malformed periodStart omits the key
+  // instead of throwing RangeError out of auth.usage and blanking the whole quota card.
+  const resetsAt = isoDateOrNull(s.periodEnds)
+  // R8-1 (O5 / §P4.3 iron rule 2): only report `used` when the vendor actually reported it.
+  // An UNKNOWN used must omit the key (host → null → not routed); inventing used:0 makes the
+  // host treat the account as untouched and route it FIRST. A known 0 is a real 0% (keep it);
+  // an expired window legitimately rolls back to 0.
+  const usedValue = expired ? 0 : (s.usedKnown ? s.usedPct : null)
   return [{
     name: "每周额度",
-    used: expired ? 0 : s.usedPct,
-    limit: 100,
-    ...(s.periodEnds ? { resetsAt: new Date(s.periodEnds).toISOString() } : {}),
+    ...(usedValue != null ? { used: usedValue, limit: 100 } : {}),
+    ...(resetsAt ? { resetsAt } : {}),
     span: Math.round(WEEK_MS / 1000),
     // R6-1: NO `aside` on the MAIN quota window. The host coerces any truthy aside (even a string)
     // to aside:true, which EXCLUDES the window from routing — the old `aside:"奖励 …"` annotation

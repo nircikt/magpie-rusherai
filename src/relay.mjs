@@ -122,10 +122,16 @@ export function extractText(obj) {
 export function extractUsage(obj) {
   const u = obj?.usage
   if (!u || typeof u !== "object") return null
-  const prompt = Number(u.prompt_tokens ?? u.input_tokens ?? 0)
-  const completion = Number(u.completion_tokens ?? u.output_tokens ?? 0)
-  if (!prompt && !completion) return null
-  return { prompt_tokens: prompt, completion_tokens: completion, total_tokens: prompt + completion }
+  // R8-4 (O4): only finite numbers count. `Number("abc")` is NaN, and JSON.stringify turns NaN into
+  // null — a partly-broken usage object would then emit {"prompt_tokens":null} to the client. Treat a
+  // non-finite side as absent and fall back to the estimate when neither side is usable.
+  const num = (v) => { const n = Number(v); return Number.isFinite(n) && n >= 0 ? n : null }
+  const prompt = num(u.prompt_tokens ?? u.input_tokens)
+  const completion = num(u.completion_tokens ?? u.output_tokens)
+  const promptTokens = prompt ?? 0
+  const completionTokens = completion ?? 0
+  if (!promptTokens && !completionTokens) return null
+  return { prompt_tokens: promptTokens, completion_tokens: completionTokens, total_tokens: promptTokens + completionTokens }
 }
 
 const sseChunk = (obj) => `data: ${JSON.stringify(obj)}\n\n`

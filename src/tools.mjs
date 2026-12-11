@@ -11,8 +11,8 @@ import path from "node:path"
 import os from "node:os"
 import {
   WEEK_MS, WEEKLY_TOKENS, REFERRAL_BONUS,
-  authRefresh, cachedSession, commit, getDoc, idTokenFrom, initialProfile, invalidateSession, makeReferralCode,
-  patchDoc, refreshSession, runQuery, summarizeProfile, toFirestore,
+  authRefresh, cachedSession, commit, getDoc, idTokenFrom, initialProfile, invalidateSession, isoDateOrNull, makeReferralCode,
+  patchDoc, refreshSession, runQuery, runQueryAll, summarizeProfile, toFirestore,
 } from "./firebase.mjs"
 import { CHAT_ENDPOINT, MODEL_IDS, SITE_ORIGIN, WORKER_ORIGIN, isKnownModel } from "./provider.mjs"
 import { USER_AGENT } from "./relay.mjs"
@@ -160,12 +160,18 @@ export async function pingModel(model, { fetchImpl = fetch, signal, timeoutMs = 
     // R6-P3: a 200 carrying an error envelope (CF challenge / hidden business error) is NOT a success.
     // ok must reflect the envelope, else the availability probe reports a false positive.
     const hasError = Boolean(payload?.error)
+    // R8-5 (N6 family): a 200 with NO content is not a working model either — the site's success
+    // frame always carries text. Counting an empty 200 as ok:true made the probe report a dead
+    // model as available. An unreadable (non-JSON) body keeps the old behaviour: res.ok decides.
+    const bodyIsJson = !("raw" in payload)
+    const hasContent = !bodyIsJson || Boolean(String(payload?.content ?? payload?.text ?? "").trim())
+    const ok = res.ok && !hasError && hasContent
     return {
       model,
-      ok: res.ok && !hasError,
+      ok,
       status: res.status,
       ms: Date.now() - started,
-      ...(res.ok && !hasError ? {} : { error: String(msgText).slice(0, 240) }),
+      ...(ok ? {} : { error: String(msgText).slice(0, 240) || (res.ok && !hasError ? "响应为空（无正文）" : "") }),
     }
   })()
   probe.catch(() => { /* late rejection after the guard won must not be unhandled */ })
@@ -333,7 +339,9 @@ export async function checkinAndClaim(ctx = {}) {
   const claimed = claim?.claimed ?? 0
   const credit = claimed > 0 ? claim.bonus : undefined
   const periodEnds = checkin.profile?.periodEnds
-  const until = periodEnds ? new Date(periodEnds).toISOString() : undefined
+  // R8-2: a malformed period would make `new Date(...).toISOString()` throw RangeError and turn a
+  // successful check-in into a `failed` outcome. Omit the key instead.
+  const until = isoDateOrNull(periodEnds) ?? undefined
   const outcome = checkin.rolledOver || claimed > 0 ? "claimed" : "done"
   const parts = [checkin.message]
   if (claimed > 0) parts.push(`自动领取 ${claimed} 个邀请奖励 +${credit.toLocaleString("en-US")} tokens`)
@@ -385,7 +393,10 @@ async function pendingInvites({ uid, idToken, profile, fetchImpl, signal }) {
   let rows = []
   let queryError = null
   try {
-    rows = await runQuery({ collection: "referrals", field: "referrerUid", value: uid, idToken, limit: 100, fetchImpl, signal })
+    // R8-3: read the WHOLE ledger. A single limit:100 read saturated permanently after 100 invites:
+    // `fresh` went empty forever and the claim reported "every row already claimed" while invite
+    // #101+ was silently never credited. runQueryAll pages via pageToken and de-dupes.
+    rows = await runQueryAll({ collection: "referrals", field: "referrerUid", value: uid, idToken, fetchImpl, signal })
   } catch (e) { queryError = String(e?.message ?? e) } // A6: a failed read is NOT "no invites"
   const claimed = new Set(Array.isArray(profile?.claimedRefs) ? profile.claimedRefs : [])
   const fresh = rows.filter((r) => r.newUserUid && !claimed.has(r.newUserUid))
@@ -472,7 +483,7 @@ async function referralInfoAuthed({ code, action, ctx, session, opSignal }) {
         profile: summarizeProfile({ ...liveProfile, ...fields }),
         note: `邀请人自领：每个有效邀请 +${REFERRAL_BONUS.toLocaleString("en-US")} tokens（原子 increment 写回自己的 bonusTokens）`,
       }
-    })
+    }, signal)
   }
 
   if (mode === "info") {
@@ -577,11 +588,14 @@ async function referralInfoAuthed({ code, action, ctx, session, opSignal }) {
 // reclaimed; and release is TOKEN-CHECKED — a slow original holder whose lock was stale-reclaimed
 // must not delete the NEW holder's lock in its finally (the classic distributed-lock bug).
 const CLAIM_LOCK_STALE_MS = 60_000
-export async function withClaimLock(uid, fn) {
+export async function withClaimLock(uid, fn, signal) {
   const lockFile = path.join(os.tmpdir(), `magpie-rusherai-claim-${uid}.lock`)
   const token = `${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2)}`
   let acquired = false
   for (let attempt = 0; attempt < 40 && !acquired; attempt++) {
+    // R8-6 (Q7): a cancelled caller must stop waiting for the lock instead of burning the full
+    // bounded wait. The wait itself is signal-aware now, so ctx.abort wakes it immediately.
+    if (signal?.aborted) throw signal.reason ?? new Error("aborted")
     try { writeFileSync(lockFile, token, { flag: "wx" }); acquired = true } catch (e) {
       if (e?.code !== "EEXIST") throw e
       try {
@@ -594,7 +608,7 @@ export async function withClaimLock(uid, fn) {
           try { renameSync(lockFile, reclaim); unlinkSync(reclaim); continue } catch { /* another waiter reclaimed first */ }
         }
       } catch { /* vanished */ }
-      await new Promise((r) => setTimeout(r, 150))
+      await sleepWithSignal(150, signal)
     }
   }
   if (!acquired) { const err = new Error("领取正在进行中（另一个会话持有锁），请稍后重试"); err.code = "rate_limit"; throw err }
@@ -603,6 +617,17 @@ export async function withClaimLock(uid, fn) {
     // the new holder's token and must survive.
     try { if (readFileSync(lockFile, "utf8") === token) unlinkSync(lockFile) } catch { /* already gone */ }
   }
+}
+
+// A sleep that wakes on abort, so lock waits and polling loops honour ctx.abort (R8-6/Q7).
+function sleepWithSignal(ms, signal) {
+  if (!signal) return new Promise((r) => setTimeout(r, ms))
+  if (signal.aborted) return Promise.reject(signal.reason ?? new Error("aborted"))
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => { signal.removeEventListener?.("abort", onAbort); resolve() }, ms)
+    const onAbort = () => { clearTimeout(timer); reject(signal.reason ?? new Error("aborted")) }
+    signal.addEventListener?.("abort", onAbort, { once: true })
+  })
 }
 
 export function formatHours(ms) {

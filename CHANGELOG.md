@@ -1,5 +1,37 @@
 # Changelog
 
+## 0.2.11
+
+### R8-1（P2）未知 used 不再编造 0，主路由窗遵守「绝不填 0」铁律
+- `summarizeProfile` 新增 `reportedNumber()` 守卫：`null`/`undefined`/`"abc"` 等非真实数值统一归 `usedKnown=false`，`usedPct=null`。
+- `windowsFrom` 在 `usedKnown===false` 时省略 `used`/`limit` 键（宿主转 null 不参与路由），真 0 与过期窗口仍报 0%。
+- 根因：旧代码 `Number(raw.used)||0` 把缺失字段归一成 0，导致账号被当空号排到队首。
+
+### R8-2（P2）非法日期不再崩卡崩签到
+- 新增 `isoDateOrNull(ms)` 导出函数：非有限 / 非正 / 超 8.64e15 → null，合法才调 `toISOString()`。
+- `summarizeProfile` 的 `periodStart` 走同一守卫；`windowsFrom` 的 `resetsAt`、`checkinAndClaim` 的 `until` 均改用 `isoDateOrNull`。
+- 根因：裸 `new Date(1e16).toISOString()` 抛 RangeError，整张额度卡和签到一起炸。
+
+### R8-3（P2）邀请 claim 分页翻全，不再 100 条饱和
+- `runQuery` 增加 `orderBy __name__ ASC` + `pageToken` 透传，返回 `nextPageToken`。
+- 新增 `runQueryAll` 循环翻页（上限 12 页 / 1000 行），Map 去重防空洞。
+- `pendingInvites` 改用 `runQueryAll`，>100 条邀请可正常领取。
+
+### R8-4（P3）extractUsage NaN 防御
+- `Number("abc")` 产生 NaN → JSON.stringify 变 null。现用 `Number.isFinite(n)&&n>=0` 过滤，非有限侧回退 0，双侧无效返回 null。
+
+### R8-5（P3）pingModel 200 空正文判 not-ok
+- 成功帧恒带 content，空 200 是死模型假阳。新增 `hasContent` 检查，空正文标 ok:false + error:"响应为空（无正文）"。
+
+### R8-6（P3）withClaimLock 接取消信号
+- 签名加 `signal` 参数，锁等待循环每轮先查 `signal.aborted`，sleep 改用 `sleepWithSignal`（AbortEvent 唤醒）。
+- `referralInfoAuthed` 的 claim 分支传入 `opSignal`。
+
+### 测试与自检
+- 新增 5 个回归测试（R8-1 unknown used、R8-2 isoDateOrNull 边界、R8-3 跨页+去重、R8-6 锁取消），总计 **124/124**。
+- `scripts/check.mjs` **258** 项全过。
+- FFFD 扫描：0 命中。
+
 ## 0.2.10 — 2026-12-11
 
 第七轮全面自检（对照 dsh-plugin-dev 契约 + 81 项交付自检）。独立 audit-r7 子代理 fresh-eyes 审计（探针 import 真实源码、注入私有 state，不触生产磁盘缓存）+ 本人逐路径复核。本轮聚焦「取消语义」「超时口径跨路径一致」「200 后空回合冷却」与「假阳正文」，全部为真实可复现缺陷。

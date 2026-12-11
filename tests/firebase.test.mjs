@@ -4,7 +4,7 @@ import { mkdtempSync, writeFileSync, rmSync, existsSync, readFileSync, unlinkSyn
 import { tmpdir } from "node:os"
 import path from "node:path"
 import { checkinInfo, checkinAndClaim, balanceInfo, referralInfo, loadAccount, pingModel, withClaimLock, statusInfo } from "../src/tools.mjs"
-import { summarizeProfile, makeReferralCode, toFirestore, fromFirestore, commit, runQuery, cachedSession, invalidateSession, __resetSessionCache, usageCacheGet, usageCacheSet, __resetUsageCache, WEEK_MS, WEEKLY_TOKENS, signUpWithPassword, isTerminalAuthError, authRefresh } from "../src/firebase.mjs"
+import { summarizeProfile, makeReferralCode, toFirestore, fromFirestore, commit, runQuery, runQueryAll, isoDateOrNull, cachedSession, invalidateSession, __resetSessionCache, usageCacheGet, usageCacheSet, __resetUsageCache, WEEK_MS, WEEKLY_TOKENS, signUpWithPassword, isTerminalAuthError, authRefresh } from "../src/firebase.mjs"
 
 beforeEach(() => { __resetSessionCache(); __resetUsageCache() })
 
@@ -566,4 +566,40 @@ test("withSession's 50s gate ACTUALLY aborts the underlying fetch — no orphan 
   await assertion
   assert.equal(sawAbort, true, "the gate must abort the underlying fetch signal, not just reject the race")
   rmSync(dir, { recursive: true, force: true })
+})
+
+// ---- R8 audit fixes --------------------------------------------------------------------------
+
+test("an UNKNOWN `used` stays unknown instead of being fabricated as 0 (R8-1)", () => {
+  // Number(null/undefined/"abc")||0 used to yield 0, and the main routing window then reported
+  // used:0 — the host reads 0% as a fresh account and routes it FIRST (O5 / §P4.3 iron rule 2).
+  for (const raw of [{ used: null }, { used: undefined }, { used: "abc" }, {}]) {
+    const s = summarizeProfile({ uid: "u", weeklyTokens: WEEKLY_TOKENS, ...raw })
+    assert.equal(s.usedKnown, false, `unknown used must stay unknown for ${JSON.stringify(raw)}`)
+    assert.equal(s.usedPct, null, "usedPct must be null (omitted), never 0, when used is unknown")
+  }
+  // A genuine 0 is a KNOWN 0% and must still be reported as such.
+  const zero = summarizeProfile({ uid: "u", weeklyTokens: WEEKLY_TOKENS, used: 0 })
+  assert.equal(zero.usedKnown, true)
+  assert.equal(zero.usedPct, 0)
+  const twelve = summarizeProfile({ uid: "u", weeklyTokens: 50_000_000, used: 12_000_000 })
+  assert.equal(twelve.usedPct, 24)
+})
+
+test("a malformed periodStart/persist date yields null, never a RangeError (R8-2)", () => {
+  // `new Date(1e16).toISOString()` throws RangeError, which blanked the quota card AND turned a
+  // successful check-in into `failed`. Both must degrade to "no date" instead.
+  assert.equal(isoDateOrNull(1e16), null, "out-of-range ms must not throw")
+  assert.equal(isoDateOrNull(Number.NaN), null)
+  assert.equal(isoDateOrNull(Number.POSITIVE_INFINITY), null)
+  assert.equal(isoDateOrNull(null), null)
+  assert.equal(isoDateOrNull(undefined), null)
+  assert.equal(isoDateOrNull("2026-01-01T00:00:00Z"), null, "a string date is not a ms timestamp")
+  assert.equal(isoDateOrNull(-5), null, "non-positive is not a real period")
+  assert.match(isoDateOrNull(1_800_000_000_000) ?? "", /^\d{4}-\d\d-\d\dT/)
+  // A malformed periodStart must not make the window look "expired" or throw inside summarizeProfile.
+  const s = summarizeProfile({ uid: "u", weeklyTokens: WEEKLY_TOKENS, used: 1, periodStart: 1e16 })
+  assert.equal(s.periodStart, 0)
+  assert.equal(s.windowExpired, false)
+  assert.equal(isoDateOrNull(s.periodEnds), null)
 })

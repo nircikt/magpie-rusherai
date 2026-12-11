@@ -301,7 +301,7 @@ export async function commit({ writes, idToken, fetchImpl = fetch, signal }) {
   return payload
 }
 
-export async function runQuery({ collection, field, op = "EQUAL", value, limit = 50, idToken, fetchImpl = fetch, signal }) {
+export async function runQuery({ collection, field, op = "EQUAL", value, limit = 50, idToken, fetchImpl = fetch, signal, pageToken }) {
   const res = await fetchImpl(`${FIRESTORE}:runQuery`, {
     method: "POST",
     headers: { authorization: `Bearer ${idToken}`, "content-type": "application/json" },
@@ -309,8 +309,11 @@ export async function runQuery({ collection, field, op = "EQUAL", value, limit =
       structuredQuery: {
         from: [{ collectionId: collection }],
         where: { fieldFilter: { field: { fieldPath: field }, op, value: toFirestore({ v: value }).v } },
+        orderBy: [{ field: { fieldPath: "__name__" }, direction: "ASCENDING" }],
         limit,
       },
+      // R8-3: continuation cursor. Without it a >limit ledger could never be read past page 1.
+      ...(pageToken ? { pageToken } : {}),
     }), signal,
   })
   const text = await res.text().catch(() => "")
@@ -327,7 +330,30 @@ export async function runQuery({ collection, field, op = "EQUAL", value, limit =
     try { rows = text.split("\n").filter(Boolean).map((l) => JSON.parse(l)) } catch { rows = [] }
   }
   if (!res.ok) throw firebaseError(res.status, rows[0] ?? { message: text })
-  return rows.filter((l) => l && l.document).map((l) => fromFirestore(l.document))
+  const docs = rows.filter((l) => l && l.document).map((l) => fromFirestore(l.document))
+  // The continuation token rides on the LAST RunQueryResponse that has one.
+  const next = rows.reduce((tok, l) => (l && typeof l.continueToken === "string" && l.continueToken ? l.continueToken : tok), null)
+  return Object.assign(docs, { nextPageToken: next })
+}
+
+// R8-3 (O11 / Q6): page through the whole ledger. A single limit:100 read permanently saturated
+// after 100 invites: `fresh` went empty forever and the claim reported "every row already claimed"
+// while invite #101+ was silently never credited. Bounded (MAX_PAGES) so a broken cursor can't spin,
+// and the token is only followed when it actually advances.
+export async function runQueryAll({ collection, field, op = "EQUAL", value, pageSize = 100, maxRows = 1000, idToken, fetchImpl = fetch, signal }) {
+  const seen = new Map()
+  let pageToken
+  for (let page = 0; page < 12; page++) {
+    const batch = await runQuery({ collection, field, op, value, limit: pageSize, idToken, fetchImpl, signal, pageToken })
+    for (const doc of batch) {
+      const key = doc?._name ?? doc?.id ?? doc?.uid ?? doc?.newUserUid ?? JSON.stringify(doc)
+      if (!seen.has(key)) seen.set(key, doc)
+    }
+    const next = batch.nextPageToken
+    if (!next || next === pageToken || batch.length < pageSize || seen.size >= maxRows) break
+    pageToken = next
+  }
+  return [...seen.values()]
 }
 
 // Referral codes are `RUSH` + 6 chars of the site's own alphabet (bundle `mw()`).
@@ -389,12 +415,42 @@ function decodeValue(v) {
 
 // ---- domain helpers (mirror of the bundle's client logic) ---------------------------------
 
+// R8-2 (P11/O6): a vendor date field may be missing, non-numeric, or out of the Date range
+// (|ms| > 8.64e15). A bare `new Date(ms).toISOString()` throws RangeError on those, which crashed
+// the whole quota card AND check-in. Guard once here: non-finite / non-positive / out-of-range → null
+// so callers OMIT the key instead of crashing or inventing an epoch date.
+const MAX_DATE_MS = 8.64e15
+export function isoDateOrNull(ms) {
+  const n = Number(ms)
+  if (!Number.isFinite(n) || n <= 0 || n > MAX_DATE_MS) return null
+  const t = new Date(n).getTime()
+  if (!Number.isFinite(t)) return null
+  try { return new Date(t).toISOString() } catch { return null }
+}
+
+// A vendor numeric field is only "reported" when it is a real number or a numeric string.
+// `Number(null)`, `Number("")` and `Number([])` are all 0 — treating those as a reported 0 is the
+// fabrication this whole guard exists to prevent.
+function reportedNumber(v) {
+  if (typeof v === "number") return Number.isFinite(v) ? v : null
+  if (typeof v === "string" && v.trim() !== "") { const n = Number(v); return Number.isFinite(n) ? n : null }
+  return null
+}
+
 export function summarizeProfile(raw) {
   if (!raw) return null
   const weekly = Number(raw.weeklyTokens) || WEEKLY_TOKENS
-  const used = Number(raw.used) || 0
+  // R8-1 (O5 / §P4.3 iron rule 2): preserve `used` nullability. `Number(null/undefined/"abc")||0`
+  // fabricated a 0 for an UNKNOWN used, and the main routing window then reported used:0 — the host
+  // reads 0% used as a fresh account and routes it to the FRONT. Unknown used must stay unknown so
+  // windowsFrom can OMIT the key (host → null → not routed). A genuine 0 is still a known 0.
+  const reportedUsed = reportedNumber(raw.used)
+  const usedKnown = reportedUsed !== null
+  const used = usedKnown ? reportedUsed : 0
   const bonus = Number(raw.bonusTokens) || 0
-  const periodStart = Number(raw.periodStart) || 0
+  // R8-2: a non-finite / non-positive / out-of-range periodStart is "no period", not a huge timestamp.
+  const reportedStart = reportedNumber(raw.periodStart)
+  const periodStart = reportedStart !== null && reportedStart > 0 && reportedStart <= MAX_DATE_MS ? reportedStart : 0
   const periodEnds = periodStart ? periodStart + WEEK_MS : 0
   const weeklyLeft = Math.max(0, weekly - used)
   return {
@@ -405,6 +461,7 @@ export function summarizeProfile(raw) {
     referredBy: raw.referredBy ?? null,
     weeklyTokens: weekly,
     used,
+    usedKnown,
     bonusTokens: bonus,
     referralCount: Number(raw.referralCount) || 0,
     totalUsed: Number(raw.totalUsed) || 0,
@@ -412,7 +469,8 @@ export function summarizeProfile(raw) {
     periodEnds,
     weeklyLeft,
     available: weeklyLeft + bonus,
-    usedPct: weekly > 0 ? Math.min(100, Math.round((used / weekly) * 1000) / 10) : 0,
+    // null when used is unknown → windowsFrom omits `used` (never fabricate 0 for routing).
+    usedPct: usedKnown ? (weekly > 0 ? Math.min(100, Math.round((used / weekly) * 1000) / 10) : 0) : null,
     windowExpired: Boolean(periodStart) && Date.now() - periodStart >= WEEK_MS,
     msUntilReset: periodStart ? Math.max(0, periodEnds - Date.now()) : 0,
   }
