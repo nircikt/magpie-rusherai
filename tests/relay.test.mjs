@@ -95,12 +95,37 @@ test("429 keeps retry-after so the host can fail over", async () => {
   assert.equal(res.headers.get("retry-after"), "2")
 })
 
-test("5xx burns both race rounds (3 identical requests each) and surfaces the 502", async () => {
+test("5xx burns the single race round (3 identical requests) and surfaces the 502", async () => {
   const fetchImpl = fakeFetch([jsonRes({ error: "boom" }, 503)])
   const relay = createRelay({ fetchImpl })
   const res = await relay("https://x/v1/chat/completions", chatInit({ model: "sol", messages: [{ role: "user", content: "hi" }] }))
-  assert.equal(fetchImpl.calls.length, 6)
+  assert.equal(fetchImpl.calls.length, 3)
   assert.equal(res.status, 502)
+})
+
+test("a turn that outlives its budget answers with the last real refusal, not 'no answer'", async () => {
+  const refusal = "This model is unavailable for free. The paid version is available now - use this slug instead: foo/bar"
+  // Hangs like a real socket: only the relay's own deadline abort ends it.
+  const hangForever = (init) => new Promise((_, reject) => init?.signal?.addEventListener("abort", () => reject(new Error("aborted"))))
+  let hang = false
+  const fetchImpl = async (url, init) => (hang ? hangForever(init) : jsonRes({ error: refusal }, 404)())
+  const relay = createRelay({ fetchImpl, options: { deadline: 1000 } })
+  const init = chatInit({ model: "gpt-6-astra", messages: [{ role: "user", content: "hi" }] })
+  assert.equal((await relay("https://x/v1/chat/completions", init)).status, 404)
+  hang = true
+  const res = await relay("https://x/v1/chat/completions", init)
+  assert.equal(res.status, 404)
+  const message = (await res.json()).error.message
+  assert.match(message, /上游没有应答/)
+  assert.match(message, /unavailable for free/)
+})
+
+test("with nothing to quote, a spent budget is an explicit timeout", async () => {
+  const fetchImpl = (url, init) => new Promise((_, reject) => init?.signal?.addEventListener("abort", () => reject(new Error("aborted"))))
+  const relay = createRelay({ fetchImpl, options: { deadline: 1000 } })
+  const res = await relay("https://x/v1/chat/completions", chatInit({ model: "sol", messages: [{ role: "user", content: "hi" }] }))
+  assert.equal(res.status, 504)
+  assert.match((await res.json()).error.message, /上游没有应答/)
 })
 
 test("a 404 on some requests and a 200 on another is a success, not a refusal", async () => {
@@ -140,11 +165,11 @@ test("a shut pool cools down: two empty turns, then one request per turn", async
   const relay = createRelay({ fetchImpl })
   const init = chatInit({ model: "gpt-6-astra", messages: [{ role: "user", content: "hi" }] })
   assert.equal((await relay("https://x/v1/chat/completions", init)).status, 404)
+  assert.equal(calls, 3)
+  assert.equal((await relay("https://x/v1/chat/completions", init)).status, 404)
   assert.equal(calls, 6)
   assert.equal((await relay("https://x/v1/chat/completions", init)).status, 404)
-  assert.equal(calls, 12)
-  assert.equal((await relay("https://x/v1/chat/completions", init)).status, 404)
-  assert.equal(calls, 13)   // cooling: one request, no race, fast fail
+  assert.equal(calls, 7)   // cooling: one request, no race, fast fail
 })
 
 test("extractText understands the dialects the worker may answer in", () => {

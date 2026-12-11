@@ -34,6 +34,9 @@ export const RusherAIPlugin = async (ctx = {}, options = {}) => {
     // the only practical way to get an answer; 1 disables the race, 4 is the cap.
     race: Number(options?.race) || undefined,
     rounds: Number(options?.rounds) || undefined,
+    // Hard per-turn budget; must answer before the host probe gives up (60 s), otherwise the
+    // host can only say "no answer" instead of the pool's real verdict.
+    deadline: Number(options?.deadline) || undefined,
   }
   const relay = createRelay({ fetchImpl, options: relayOptions })
   const toolCtx = (extra = {}) => ({ fetchImpl, directory: ctx?.directory ?? "", ...extra })

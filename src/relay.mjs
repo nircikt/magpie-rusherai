@@ -20,8 +20,13 @@ const TTFB_TIMEOUT_MS = 90_000     // a 200 has been measured at 61 s; never jud
 const IDLE_TIMEOUT_MS = 120_000    // max gap between two real data frames
 const RETRY_DELAY_MS = 600
 const RACE_WIDTH = 3               // identical requests per round
-const RACE_ROUNDS = 2              // rounds before reporting the refusal
+const RACE_ROUNDS = 1              // the budget below leaves no room for a second round
 const COOLDOWN_MS = 5 * 60_000     // after two empty turns: one request per round, fail fast
+// Hosts give up on a probe at 60 s and then report "no answer"; answering first is what makes
+// the difference between a diagnosis and a shrug.
+const DEADLINE_MS = 50_000
+const REFUSAL_TTL_MS = 10 * 60_000 // how long an observed upstream refusal stays quotable
+const CODES_TIMEOUT = "upstream_timeout"
 
 export const USER_AGENT =
   "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/158.0.0.0 Safari/537.36"
@@ -126,11 +131,20 @@ function completionChunk(model, delta) {
 // One round of identical requests; the first 200 wins and every loser is aborted (its body is
 // either cancelled or drained, so no socket is left hanging). Failure returns the most
 // informative status instead of the first one, so a mixed batch reports the real reason.
-async function raceUpstream({ fetchImpl, upstreamBody, signal, extraHeaders, width = RACE_WIDTH }) {
+async function raceUpstream({ fetchImpl, upstreamBody, signal, extraHeaders, width = RACE_WIDTH, budgetMs = 0 }) {
   const controllers = []
   const unlinks = []
   let winner = null
   let winnerCtrl = null
+  let deadlineHit = false
+
+  let deadlineTimer
+  if (budgetMs > 0) {
+    deadlineTimer = setTimeout(() => {
+      deadlineHit = true
+      for (const ac of controllers) if (!ac.signal.aborted) ac.abort(new Error("upstream budget spent"))
+    }, budgetMs)
+  }
 
   const open = () => {
     const ac = new AbortController()
@@ -167,6 +181,7 @@ async function raceUpstream({ fetchImpl, upstreamBody, signal, extraHeaders, wid
   try {
     results = await Promise.all(Array.from({ length: Math.max(1, width) }, attempt))
   } finally {
+    if (deadlineTimer) clearTimeout(deadlineTimer)
     for (const unlink of unlinks) unlink()
   }
   if (winner) return { res: winner, ctrl: winnerCtrl }
@@ -175,6 +190,7 @@ async function raceUpstream({ fetchImpl, upstreamBody, signal, extraHeaders, wid
   const withStatus = failures.filter((f) => f.status)
   const chosen = withStatus.find((f) => f.status !== 404) ?? withStatus[0]
   if (chosen) return { status: chosen.status, text: chosen.text }
+  if (deadlineHit) return { status: 0, timeout: true }
   throw failures[0]?.error ?? new Error("upstream unreachable")
 }
 
@@ -253,6 +269,9 @@ export function createRelay({ fetchImpl, options = {} }) {
   // The cooldown keeps one request per round for a few minutes, then racing resumes.
   let emptyStreak = 0
   let cooldownUntil = 0
+  // Last refusal seen from upstream, kept so a turn that dies on the deadline can still say what
+  // the pool said a moment ago instead of the useless "no answer".
+  let lastRefusal = null
   return async function relay(input, init) {
     const req = parseRequestBody(init?.body)
     const model = isKnownModel(req.model) ? req.model : DEFAULT_MODEL
@@ -267,12 +286,18 @@ export function createRelay({ fetchImpl, options = {} }) {
     const cooling = Date.now() < cooldownUntil
     const raceWidth = cooling ? 1 : Math.min(4, Math.max(1, Number(options.race) || RACE_WIDTH))
     const raceRounds = cooling ? 1 : Math.min(3, Math.max(1, Number(options.rounds) || RACE_ROUNDS))
+    // Hard wall-clock budget for the whole turn. A host probe gives up at 60 s and then knows
+    // nothing; finishing inside that window turns "no answer" into the real upstream verdict.
+    const budgetMs = Math.max(1_000, Number(options.deadline) || DEADLINE_MS)
+    const deadlineAt = Date.now() + budgetMs
     let res
     let lastError
     for (let round = 1; round <= raceRounds; round++) {
+      const remaining = deadlineAt - Date.now()
+      if (remaining <= 500) break
       let raced
       try {
-        raced = await raceUpstream({ fetchImpl, upstreamBody, signal: init?.signal, width: raceWidth })
+        raced = await raceUpstream({ fetchImpl, upstreamBody, signal: init?.signal, width: raceWidth, budgetMs: remaining })
       } catch (error) {
         lastError = error
         if (init?.signal?.aborted || round === raceRounds) throw error
@@ -280,14 +305,16 @@ export function createRelay({ fetchImpl, options = {} }) {
         continue
       }
       if (raced.res) { res = raced.res; emptyStreak = 0; cooldownUntil = 0; break }
+      if (raced.timeout) { lastError = new ApiError(504, CODES_TIMEOUT, "upstream budget spent"); break }
       let payload
       try { payload = JSON.parse(raced.text) } catch { payload = { error: raced.text } }
       const apiError = asApiError(raced.status, payload)
       lastError = apiError
+      if (raced.status === 404) lastRefusal = { text: apiError.message, at: Date.now() }
       // 404 is the pool's stochastic "not this time" (and 5xx a transient), so another round is
       // the same thing the site does when the user presses send again — never a fabricated answer.
       const retriable = raced.status >= 500 || raced.status === 404
-      if (retriable && round < raceRounds && !init?.signal?.aborted) {
+      if (retriable && round < raceRounds && !init?.signal?.aborted && deadlineAt - Date.now() > 5_000) {
         await new Promise((r) => setTimeout(r, RETRY_DELAY_MS))
         continue
       }
@@ -297,7 +324,16 @@ export function createRelay({ fetchImpl, options = {} }) {
       }
       return errorResponseOf(apiError)
     }
-    if (!res) return errorResponseOf(lastError instanceof ApiError ? lastError : new ApiError(502, "upstream_error", String(lastError?.message ?? "上游无响应")))
+    if (!res) {
+      // Nothing came back in time. Report the deadline, and attach the last real upstream
+      // refusal (with its timestamp) so the caller learns why instead of "no answer".
+      const fresh = lastRefusal && Date.now() - lastRefusal.at < REFUSAL_TTL_MS
+      const seconds = Math.round(budgetMs / 1000)
+      const message = fresh
+        ? `RusherAI: ${seconds} s 内上游没有应答（免费池会排队）。最近一次真实拒绝（${new Date(lastRefusal.at).toISOString()}）：${lastRefusal.text}`
+        : `RusherAI: ${seconds} s 内上游没有应答，也没有可引用的最近拒绝记录。`
+      return errorResponseOf(new ApiError(fresh ? 404 : 504, fresh ? "model_unavailable" : CODES_TIMEOUT, message))
+    }
 
     const contentType = (res.headers.get("content-type") ?? "").toLowerCase()
     const id = `chatcmpl-rusherai-${Date.now().toString(36)}`

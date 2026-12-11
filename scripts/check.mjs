@@ -88,7 +88,7 @@ try {
 
   let calls = 0
   const r4 = await mk(async () => { calls++; return json({ error: "boom" }, 503)() })("https://x/v1/chat/completions", { method: "POST", body: JSON.stringify({ model: "sol", messages: [{ role: "user", content: "hi" }] }) })
-  check(r4.status === 502 && calls === 6, `5xx 耗尽两轮竞速（3×2）后收敛为 502（实际 status=${r4.status}, calls=${calls}）`)
+  check(r4.status === 502 && calls === 3, `5xx 耗尽单轮竞速（3 路）后收敛为 502（实际 status=${r4.status}, calls=${calls}）`)
 
   let n = 0
   const r4b = await mk(async () => {
