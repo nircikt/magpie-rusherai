@@ -193,9 +193,13 @@ async function raceUpstream({ fetchImpl, upstreamBody, signal, extraHeaders, wid
         return null
       }
       const text = await res.text().catch(() => "")
-      const out = { status: res.status, text }
+      const out = { status: res.status, text, retryAfter: res.headers.get("retry-after") }
       settledResults.push(out)
-      releaseFirst()
+      // A3: grace exists because the pool's 404 refusal is SLOW (14-61 s), so siblings have already
+      // had ample time to land a 200. A FAST real 5xx (CF 502/503 can return <1 s) does not satisfy
+      // that premise — starting grace on it would abort a healthy sibling whose 200 lands ~4 s in.
+      // Only the stochastic 404 starts the grace window; other statuses end via allDone/deadline.
+      if (res.status === 404) releaseFirst()
       return out
     } catch (error) {
       const out = { status: 0, error }
@@ -226,12 +230,14 @@ async function raceUpstream({ fetchImpl, upstreamBody, signal, extraHeaders, wid
     for (const unlink of unlinks) unlink()
   }
   if (winner) return { res: winner, ctrl: winnerCtrl }
-  if (deadlineHit) return { status: 0, timeout: true }
-
-  // Only consult attempts that actually settled — do not wait for swallowed-signal stragglers.
+  // A2: a real refusal that settled inside the budget must not be discarded just because the
+  // deadline also fired (e.g. a 404 at deadline-2 s while grace is still pending). Returning it lets
+  // the relay persist lastRefusal / advance the cooldown streak and quote the real verdict instead
+  // of a bare "no answer" timeout. Only when NOTHING real settled is it a genuine timeout.
   const withStatus = settledResults.filter((f) => f.status)
   const chosen = withStatus.find((f) => f.status !== 404) ?? withStatus[0]
-  if (chosen) return { status: chosen.status, text: chosen.text }
+  if (chosen) return { status: chosen.status, text: chosen.text, retryAfter: chosen.retryAfter }
+  if (deadlineHit) return { status: 0, timeout: true }
   throw settledResults[0]?.error ?? new Error("upstream unreachable")
 }
 
@@ -407,7 +413,6 @@ export function createRelay({ fetchImpl, options = {}, state }) {
     const budgetMs = Math.max(1_000, Number(options.deadline) || DEADLINE_MS)
     const deadlineAt = Date.now() + budgetMs
     let res
-    let lastError
     for (let round = 1; round <= raceRounds; round++) {
       const remaining = deadlineAt - Date.now()
       if (remaining <= 500) break
@@ -415,17 +420,22 @@ export function createRelay({ fetchImpl, options = {}, state }) {
       try {
         raced = await raceUpstream({ fetchImpl, upstreamBody, signal: init?.signal, width: raceWidth, budgetMs: remaining, graceMs })
       } catch (error) {
-        lastError = error
-        if (init?.signal?.aborted || round === raceRounds) throw error
+        if (init?.signal?.aborted) throw error
+        // R4-1: every attempt failing at the transport layer (ECONNREFUSED / DNS / reset) used to
+        // throw a BARE Error out of loader.fetch — no status, no x-magpie-sign-in: kept, so the host
+        // could not tell a network blip from a credential failure. Surface it as a real 502+kept.
+        if (round === raceRounds) return errorResponseOf(asApiError(502, error))
         await new Promise((r) => setTimeout(r, RETRY_DELAY_MS))
         continue
       }
       if (raced.res) { res = raced.res; st.emptyStreak = 0; st.cooldownUntil = 0; persist(); break }
-      if (raced.timeout) { lastError = new ApiError(504, CODES_TIMEOUT, "upstream budget spent"); break }
+      if (raced.timeout) break
       let payload
       try { payload = JSON.parse(raced.text) } catch { payload = { error: raced.text } }
       const apiError = upstreamError(raced.status, payload)
-      lastError = apiError
+      // A8: honour the upstream's own Retry-After when present (e.g. 3600) instead of the fixed 2/60
+      // guess, so the gateway does not retry an exhausted pool too early.
+      if (raced.retryAfter) { const ra = Number(raced.retryAfter); if (Number.isFinite(ra) && ra > 0) apiError.retryAfter = ra }
       if (raced.status === 404) { st.lastRefusal = { text: apiError.message, at: Date.now() }; persist() }
       // 404 is the pool's stochastic "not this time" (and 5xx a transient), so another round is
       // the same thing the site does when the user presses send again — never a fabricated answer.
@@ -462,20 +472,43 @@ export function createRelay({ fetchImpl, options = {}, state }) {
     // Non-SSE upstream (stream:false → worker answers {"content":…}): aggregate or synthesize.
     if (!contentType.includes("text/event-stream")) {
       // P2-5: a 200 JSON body (often a hidden error envelope / CF challenge page) can drip or hang.
-      // The race budget only covered TTFB and the winner's fetch controller is already unlinked, so
-      // res.text() needs its own budget gate or it hangs until the host kills the process.
-      const textPromise = res.text()
-      textPromise.catch(() => { /* late rejection after the gate won */ })
+      // The race budget only covered TTFB, so the body read needs its own budget gate. R4-2: read
+      // through an OWNED reader — res.text() locks the stream, so the old res.body.cancel() on
+      // timeout was a no-op (locked-stream rejection) and the socket was never actually released.
+      // A mid-body socket reset also used to throw bare; it is a 502+kept now.
       let bodyTimer
       let bodyTimedOut = false
-      const text = await Promise.race([
-        textPromise,
-        new Promise((resolve) => {
-          bodyTimer = setTimeout(() => { bodyTimedOut = true; res.body?.cancel?.().catch?.(() => {}); resolve("") }, Math.max(1_000, deadlineAt - Date.now()))
-        }),
-      ])
-      clearTimeout(bodyTimer)
+      let bodyFailed = null
+      let text = ""
+      const reader = res.body?.getReader?.()
+      if (reader) {
+        const dec = new TextDecoder()
+        let openGate
+        const gate = new Promise((r) => { openGate = r })
+        bodyTimer = setTimeout(() => { bodyTimedOut = true; openGate() }, Math.max(1_000, deadlineAt - Date.now()))
+        const onCallerAbort = () => openGate()
+        if (init?.signal?.aborted) onCallerAbort()
+        else init?.signal?.addEventListener("abort", onCallerAbort, { once: true })
+        try {
+          while (true) {
+            const chunk = await Promise.race([reader.read(), gate])
+            if (chunk === undefined || chunk.done) break // gate fired (timeout / caller abort) or EOF
+            text += dec.decode(chunk.value, { stream: true })
+          }
+          text += dec.decode()
+        } catch (error) {
+          bodyFailed = error
+        } finally {
+          clearTimeout(bodyTimer)
+          init?.signal?.removeEventListener("abort", onCallerAbort)
+          try { reader.cancel().catch(() => {}) } catch { /* already released */ }
+        }
+      } else {
+        text = await res.text().catch(() => "")
+      }
+      if (init?.signal?.aborted) throw init.signal.reason ?? new Error("aborted")
       if (bodyTimedOut) return errorResponseOf(new ApiError(504, CODES_TIMEOUT, "上游正文读取超时"))
+      if (bodyFailed) return errorResponseOf(asApiError(502, bodyFailed))
       let payload
       try { payload = JSON.parse(text) } catch { payload = { content: text } }
       const content = extractText(payload) || (typeof payload?.content === "string" ? payload.content : "")
@@ -579,7 +612,6 @@ export function createRelay({ fetchImpl, options = {}, state }) {
         const enc = new TextEncoder()
         let usage = null
         let producedText = ""
-        let produced = false
         const emit = (obj) => {
           usage = extractUsage(obj) ?? usage
           const text = extractText(obj)
@@ -588,7 +620,6 @@ export function createRelay({ fetchImpl, options = {}, state }) {
             if (errText) { const e = upstreamError(400, obj); throw new ApiError(e.status, e.code, errText) }
             return
           }
-          produced = true
           producedText += text
           controller.enqueue(enc.encode(sseChunk(completionChunk(model, { content: text }, id, created))))
         }
@@ -602,7 +633,6 @@ export function createRelay({ fetchImpl, options = {}, state }) {
             try { obj = JSON.parse(value) } catch { continue }
             emit(obj)
           }
-          if (!produced) throw new ApiError(502, "upstream_error", "上游流没有返回任何内容")
           const finalUsage = usage ?? estimateUsage(upstreamBody.messages, producedText)
           controller.enqueue(enc.encode(sseChunk({
             id, object: "chat.completion.chunk", created, model,

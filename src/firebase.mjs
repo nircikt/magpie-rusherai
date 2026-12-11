@@ -238,8 +238,11 @@ export async function patchDoc({ path, fields, idToken, fetchImpl = fetch, signa
 // Atomic commit. `writes` is a list of:
 //   { update: path, fields: {...}, transform: [{field, increment} | {field, appendMissingElements}] }
 // Field transforms are the REST equivalent of FieldValue.increment() / arrayUnion(). A single input
-// write may carry both plain fields and transforms; the API cannot update+transform one document in
-// one op, so each expands into an update write and a separate transform write (neither is dropped).
+// write may carry both plain fields and transforms. Firestore's Write.updateTransforms CAN combine
+// update+transform on one document in a single op; here each input write is expanded into an update
+// write plus a separate transform write, which :commit also accepts (the old JS SDK's shape, measured
+// 200 live). The two-op expansion is kept because it is the live-verified shape; the "cannot combine
+// update+transform" restriction applies to batchWrite, NOT to :commit (A11 comment correction).
 // No currentDocument precondition is used: this project's rules reject readWrite transactions
 // (recon FIREBASE.md §5), but a blind atomic commit with transforms is allowed (measured 200).
 export async function commit({ writes, idToken, fetchImpl = fetch, signal }) {

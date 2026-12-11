@@ -239,7 +239,11 @@ export const RusherAIPlugin = async (ctx = {}, options = {}) => {
         // isolates; the TTL is taken at write time so a 12 s timeout failure is not cached expired.
         const cached = usageCacheGet(refresh)
         if (cached) return cached
-        const signal = opts?.signal
+        // A9: own controller so the 12 s timeout actually aborts the underlying mint/profile fetch
+        // (the host may swallow AbortSignal, but we still signal it); a CALLER cancellation is not a
+        // provider failure and must not poison the shared disk cache for other isolates.
+        const ctrl = new AbortController()
+        const signal = opts?.signal ? AbortSignal.any([opts.signal, ctrl.signal]) : ctrl.signal
         let timer
         try {
           // The 12 s budget covers the WHOLE read (mint + profile), not just the first await, so a
@@ -252,13 +256,13 @@ export const RusherAIPlugin = async (ctx = {}, options = {}) => {
               const { profile } = await ensureProfile({ idToken: session.idToken, uid: session.uid, email: session.email ?? "", fetchImpl, signal })
               return { plan: "RusherAI Free · 50M tokens / 7 天", windows: windowsFrom(profile) }
             })(),
-            new Promise((_, reject) => { timer = setTimeout(() => reject(new Error("usage timeout")), USAGE_TIMEOUT_MS) }),
+            new Promise((_, reject) => { timer = setTimeout(() => { ctrl.abort(new Error("usage timeout")); reject(new Error("usage timeout")) }, USAGE_TIMEOUT_MS) }),
           ])
           usageCacheSet(refresh, value, 60_000)
           return value
         } catch (error) {
           const value = { error: String(error?.message ?? error), windows: [], signIn: "kept" }
-          usageCacheSet(refresh, value, 5_000)
+          if (!opts?.signal?.aborted) usageCacheSet(refresh, value, 5_000)
           return value
         } finally {
           clearTimeout(timer)

@@ -404,3 +404,61 @@ test("a fast transport failure does not start a grace window that kills a slower
   const res = await relay("https://x/v1/chat/completions", chatInit({ model: "sol", messages: [{ role: "user", content: "hi" }], stream: false }))
   assert.equal(res.status, 200, "the healthy sibling 200 must survive; a status-0 transport error must not trigger early grace abort")
 })
+
+// ---- fourth-audit regressions (0.2.6) -------------------------------------------------------
+
+test("all attempts failing at transport surface a 502+kept, not a bare throw (R4-1)", async () => {
+  const fetchImpl = fakeFetch([() => { throw new Error("ECONNREFUSED") }])
+  const relay = createRelay({ fetchImpl })
+  const res = await relay("https://x/v1/chat/completions", chatInit({ model: "sol", messages: [{ role: "user", content: "hi" }], stream: false }))
+  assert.equal(res.status, 502, "a network blip must be a real HTTP error, not a bare throw out of loader.fetch")
+  assert.equal(res.headers.get("x-magpie-sign-in"), "kept")
+})
+
+test("non-stream JSON body that drips past the budget is a 504 (R4-2)", async () => {
+  const body = new ReadableStream({ start(c) { c.enqueue(new TextEncoder().encode('{"content":"par')); /* never closes */ } })
+  const fetchImpl = fakeFetch([() => new Response(body, { status: 200, headers: { "content-type": "application/json" } })])
+  const relay = createRelay({ fetchImpl, options: { deadline: 1500, race: 1, rounds: 1, grace: 0 } })
+  const res = await relay("https://x/v1/chat/completions", chatInit({ model: "sol", messages: [{ role: "user", content: "hi" }], stream: false }))
+  assert.equal(res.status, 504)
+})
+
+test("non-stream JSON body socket reset is a 502+kept, not a bare throw (R4-2)", async () => {
+  const body = new ReadableStream({ start(c) { c.error(new Error("reset")) } })
+  const fetchImpl = fakeFetch([() => new Response(body, { status: 200, headers: { "content-type": "application/json" } })])
+  const relay = createRelay({ fetchImpl })
+  const res = await relay("https://x/v1/chat/completions", chatInit({ model: "sol", messages: [{ role: "user", content: "hi" }], stream: false }))
+  assert.equal(res.status, 502)
+  assert.equal(res.headers.get("x-magpie-sign-in"), "kept")
+})
+
+test("a real refusal settled inside the budget is returned even when the deadline also fires (A2)", async () => {
+  const fetchImpl = fakeFetch([
+    () => new Promise((r) => setTimeout(() => r(jsonRes({ error: "This model is unavailable for free. use a/b" }, 404)()), 1200)),
+    () => new Promise(() => {}),
+    () => new Promise(() => {}),
+  ])
+  const relay = createRelay({ fetchImpl, options: { race: 3, grace: 1000, deadline: 1500 } })
+  const res = await relay("https://x/v1/chat/completions", chatInit({ model: "sol", messages: [{ role: "user", content: "hi" }], stream: false }))
+  assert.equal(res.status, 404, "the settled real 404 must win over a bare deadline timeout (and feed the cooldown streak)")
+})
+
+test("a fast real 5xx does not start grace that kills a slower sibling 200 (A3)", async () => {
+  const fetchImpl = fakeFetch([
+    () => new Promise((r) => setTimeout(() => r(jsonRes({ error: "boom" }, 503)()), 50)),
+    () => new Promise((r) => setTimeout(() => r(jsonRes({ content: "healthy" })()), 800)),
+    () => new Promise((r) => setTimeout(() => r(jsonRes({ error: "boom" }, 503)()), 60)),
+  ])
+  const relay = createRelay({ fetchImpl, options: { race: 3, grace: 300, deadline: 5000 } })
+  const res = await relay("https://x/v1/chat/completions", chatInit({ model: "sol", messages: [{ role: "user", content: "hi" }], stream: false }))
+  assert.equal(res.status, 200, "the healthy sibling 200 at 800 ms must survive; a fast 503 must not trigger grace abort")
+  assert.equal((await res.json()).choices[0].message.content, "healthy")
+})
+
+test("an upstream 429 Retry-After header is honoured over the fixed guess (A8)", async () => {
+  const fetchImpl = fakeFetch([() => new Response(JSON.stringify({ error: "rate_limit exceeded" }), { status: 429, headers: { "content-type": "application/json", "retry-after": "3600" } })])
+  const relay = createRelay({ fetchImpl })
+  const res = await relay("https://x/v1/chat/completions", chatInit({ model: "sol", messages: [{ role: "user", content: "hi" }], stream: false }))
+  assert.equal(res.status, 429)
+  assert.equal(res.headers.get("retry-after"), "3600", "the upstream's own Retry-After must pass through, not the fixed 2 s")
+})

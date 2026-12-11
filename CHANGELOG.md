@@ -1,5 +1,23 @@
 # Changelog
 
+## 0.2.6 — 2026-12-11
+
+第四轮全面自检（独立 fresh-eyes 审计 + 本人逐文件复核 + 注入 state/fake fetch 实证）后的正确性与健壮性修复。审计同时确认了本轮早先落盘的 R4-1/2/3/4 自查修复。
+
+- **claim 锁双领残留根治（P1，A1）**：0.2.5 的 token 化释放只防「慢持有者误删新锁」，未关「双入临界区」。两条路径：① stale 回收用 stat→unlink 非原子，B/C 两等待者可同时删旧锁、各自建新锁 → 同时进入 → 各 +5M；② 持有期无心跳，fn 内 Firestore 调用无硬闸，宿主吞信号时一次黑洞可让 fn 活过 60s stale 窗口被干净回收 → 双领。改为：回收用**原子 rename 抢占**（`renameSync(lock, lock.reclaim.token)`，仅 rename 成功者继续，败者 ENOENT 重轮询），配合 A4 的 50s 硬闸使 fn 不可能活过 60s 窗口。stale 窗口 15s→60s（大于宿主 55s 工具时限，活锁不被回收）。
+- **Firestore 全链路硬闸（P2，A4）**：checkin/balance/referral 的 Firestore 调用此前只透传 signal，宿主吞 AbortSignal 时黑洞连接可挂过 55s 宿主时限并喂 A1。`withSession` 现把整段（铸币 + op + 一次 401 重铸重试）包进 `Promise.race([work, 50s 硬计时器])`，到点归一 504 upstream_timeout。
+- **deadline 不再丢弃已落定真实拒绝（P2，A2）**：首个真实 404 在 (deadline-grace, deadline) 区间到达且兄弟在途时，deadline 先触发 → 旧代码返回纯 timeout，那条 404 既不返回也不写 lastRefusal/emptyStreak（冷却计数漏加、下回合重复烧请求）。改为 raceUpstream 收尾**优先返回已落定的真实状态**（即使 deadlineHit），仅当无任何真实状态落定才是真 timeout。实证：404@1200ms/deadline1500/grace1000 → 旧 504+lastRefusal=null，新 404。
+- **grace 仅对慢 404 启动（P2，A3）**：P2-15 只排除 status-0 传输错误，但快速真实 5xx（CF 502/503 可 <1s）同样启动 3s grace，误杀 ~4s 才到的健康兄弟 200。grace 的设计前提是「真实拒绝慢（14-61s）、兄弟已有充分时间」，快速 5xx 不满足。改为**仅 404 启动 grace**，其余状态交 allDone/deadline。实证：503@50ms/200@800ms/grace300 → 旧 502（200 被杀），新 200。
+- **未知 referral action 拒绝（P2，A5）**：`action:"calim"`（拼写错）/任意非 claim/info 字符串 + 有效 code 此前落穿到 redeem 分支，写 create-only 流水 + 绑 referredBy（永久不可改）。execute 内现对 mode 做 enum 复核，非 {info,claim,redeem} 抛 invalid_request，不猜测意图。
+- **查询失败不再误报「无邀请」（P3，A6）**：balance/pendingInvites 的 runQuery catch→[] 把 403/5xx/网络错静默当空，claim 误报「名下还没有邀请流水」。改为区分失败与空：claim 遇查询失败抛 upstream_error（不领），info/balance 附 invitesQueryError 字段。
+- **saveAccount 原子写 + 权限兜底（P3，A7）**：直接 writeFileSync 无 tmp+rename（写中途崩溃 JSON 损坏），且 mode 仅创建时生效（旧宽松权限文件仍可读）。改为 tmp+rename+chmodSync(0600) 兜底，与 session/usage/state 一致。
+- **上游 Retry-After 透传（P3，A8）**：竞速此前只捕获 status+text 丢响应头，429 恒回固定 2/60。现捕获上游 retry-after 头，存在且有限正数时覆盖默认值（如上游 3600 不再被压成 2 致网关过早重试）。
+- **usage 取消不毒化缓存 + 超时 abort 底层（P3，A9）**：调用方 abort 此前被当失败缓存 5s（其他 isolate 额度卡片误显错误）；12s 超时只 reject 外层不 abort 底层。改为自有 AbortController（超时 abort 底层 mint/profile），调用方取消不写缓存。
+- **死分支/外观清理（P3，A11）**：移除 streaming `if(!produced)` 不可达分支（firstObj 必含正文）；pingModel 上游 error 为对象时不再 "[object Object]"（JSON.stringify）；纠正 firebase commit 注释（Write.updateTransforms 可单 op update+transform，双 op 展开是 :commit 已验证形状，「不可合并」限制仅针对 batchWrite）。
+- **本轮早先自查修复（R4-1/2/3/4，审计确认）**：① 全传输失败裸抛 Error 出 loader.fetch（无状态码/无 kept）→ 归一 502+kept；② 非 SSE JSON 正文闸改自持 reader（旧 res.text() 锁流致 body.cancel() no-op、socket 不复位），超时真取消连接、复位归一 502、加调用方 abort 监听；③ claim 锁 token 化释放 + stale 60s；④ redeem 残缺流水（无 referrerUid）也拒绑（旧仅判 referrerUid 存在且不等，缺失时仍绑致无人可领的分叉）。
+- 测试 74 → **85**（新增：全传输失败 502+kept、JSON 正文滴流 504/复位 502、claim 锁 token 释放/原子回收 stale、redeem 残缺流水拒绑、deadline 保留已落定 404、快速 5xx 不误启 grace、上游 Retry-After 透传、未知 action 拒绝、claim 查询失败抛错）；自检 **243** 项通过。
+- 仍属客观受限/已披露的观察项（非 bug）：A10 永不 settle 的 promise 逐帧累积 reaction（32k 输出量级影响微，未改）；模型声明 reasoning:true 但 relay 仅转发 content，上游 thinking 流是否发 delta.reasoning_content 未实证（免费池 ~97% 404 且慢，未烧请求验证），若发则思考文本被丢弃——待一次真实 thinking 流确认；站点端跨客户端并发 claim 仍需服务端前置条件（规则不允许，已披露收窄）。
+
 ## 0.2.5 — 2026-12-11
 
 第三轮全面自检（独立 fresh-eyes 审计 + 逐路径复核 + 网关实测）后的正确性与健壮性修复：

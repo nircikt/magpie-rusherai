@@ -1,9 +1,9 @@
 import test, { beforeEach } from "node:test"
 import assert from "node:assert/strict"
-import { mkdtempSync, writeFileSync, rmSync } from "node:fs"
+import { mkdtempSync, writeFileSync, rmSync, existsSync, readFileSync, unlinkSync, utimesSync } from "node:fs"
 import { tmpdir } from "node:os"
 import path from "node:path"
-import { checkinInfo, balanceInfo, referralInfo, loadAccount, pingModel } from "../src/tools.mjs"
+import { checkinInfo, balanceInfo, referralInfo, loadAccount, pingModel, withClaimLock } from "../src/tools.mjs"
 import { summarizeProfile, makeReferralCode, toFirestore, fromFirestore, commit, runQuery, cachedSession, invalidateSession, __resetSessionCache, usageCacheGet, usageCacheSet, __resetUsageCache, WEEK_MS, WEEKLY_TOKENS } from "../src/firebase.mjs"
 
 beforeEach(() => { __resetSessionCache(); __resetUsageCache() })
@@ -405,4 +405,63 @@ test("pingModel returns a timeout result even when fetchImpl swallows AbortSigna
   assert.equal(r.ok, false)
   assert.equal(r.status, 0)
   assert.match(r.error, /timeout/, "the hard race must settle the probe inside the deadline instead of hanging")
+})
+
+test("claim lock release is token-checked: a replaced lock survives the original holder's finally (R4-3)", async () => {
+  const uid = "lock-test-uid"
+  const lockFile = path.join(tmpdir(), `magpie-rusherai-claim-${uid}.lock`)
+  try { unlinkSync(lockFile) } catch { /* absent */ }
+  await withClaimLock(uid, async () => {
+    // simulate a stale reclaim by another isolate replacing our lock while fn ran slow
+    writeFileSync(lockFile, "some-other-holder-token")
+  })
+  assert.equal(existsSync(lockFile), true, "must not delete a lock that no longer carries our token")
+  assert.equal(readFileSync(lockFile, "utf8"), "some-other-holder-token")
+  unlinkSync(lockFile)
+})
+
+test("redeem rejects a malformed ledger with no referrerUid, never binds (R4-4)", async () => {
+  const dir = accountDir()
+  const calls = []
+  const fetchImpl = async (url, init = {}) => {
+    const method = String(init.method ?? "GET").toUpperCase()
+    calls.push({ url, method })
+    if (url.includes("securetoken")) return tokenResponse()
+    if (url.includes(`referrals/${UID}`) && method === "GET") return new Response(JSON.stringify({ fields: toFirestore({ newUserUid: UID }) }), { status: 200 }) // no referrerUid
+    if (url.includes("referralCodes/") && method === "GET") return new Response(JSON.stringify({ fields: toFirestore({ uid: "inviter-B", displayName: "Bob" }) }), { status: 200 })
+    if (url.includes(`users/${UID}`) && method === "GET") return new Response(JSON.stringify({ fields: toFirestore(baseProfile()) }), { status: 200 })
+    if (method === "PATCH") return new Response(JSON.stringify({ fields: toFirestore({ ok: true }) }), { status: 200 })
+    return new Response("{}", { status: 404 })
+  }
+  await assert.rejects(() => referralInfo({ code: "RUSHBBB222", directory: dir, fetchImpl }), /不能改绑/)
+  assert.equal(calls.some((c) => c.method === "PATCH" && c.url.includes(`users/${UID}`) && c.url.includes("referredBy")), false, "must not bind when the permanent ledger records no usable inviter")
+  rmSync(dir, { recursive: true, force: true })
+})
+
+test("an unknown referral action is rejected, never falls through to an irreversible redeem (A5)", async () => {
+  const dir = accountDir()
+  const fetchImpl = fakeFirestore({ profile: baseProfile(), codeDoc: { uid: "inviter-1", displayName: "Alice" } })
+  await assert.rejects(() => referralInfo({ action: "calim", code: "RUSHXYZ789", directory: dir, fetchImpl }), /info \/ claim \/ redeem/)
+  assert.equal(fetchImpl.calls.some((c) => c.method === "PATCH"), false, "no ledger write / bind on an unknown action")
+  rmSync(dir, { recursive: true, force: true })
+})
+
+test("claim surfaces a failed ledger query instead of reporting 'no invites' (A6)", async () => {
+  const dir = accountDir()
+  const fetchImpl = fakeFirestore({ profile: baseProfile({ claimedRefs: [] }), fail: (url) => url.includes(":runQuery") })
+  await assert.rejects(() => referralInfo({ action: "claim", directory: dir, fetchImpl }), /查询失败/)
+  assert.equal(fetchImpl.calls.some((c) => c.url.includes(":commit")), false, "must not credit on a failed read")
+  rmSync(dir, { recursive: true, force: true })
+})
+
+test("a stale claim lock is reclaimed atomically so a crash cannot deadlock claims (A1)", async () => {
+  const uid = "stale-lock-uid"
+  const lockFile = path.join(tmpdir(), `magpie-rusherai-claim-${uid}.lock`)
+  writeFileSync(lockFile, "dead-holder-token")
+  const old = new Date(Date.now() - 120_000) // older than the 60 s stale window
+  utimesSync(lockFile, old, old)
+  let ran = false
+  await withClaimLock(uid, async () => { ran = true })
+  assert.equal(ran, true, "the stale lock must be reclaimed via atomic rename")
+  assert.equal(existsSync(lockFile), false, "our own lock is released after fn completes")
 })

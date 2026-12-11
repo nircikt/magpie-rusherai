@@ -6,7 +6,7 @@
 // Contract reminders: `execute(args, ctx)` returns a plain JSON-serialisable object (the host
 // serialises it; never return a JSON string), must pass ctx.abort through, and must never invent
 // a "claimed" result when nothing was actually credited.
-import { existsSync, readFileSync, writeFileSync, mkdirSync, statSync, unlinkSync } from "node:fs"
+import { existsSync, readFileSync, writeFileSync, mkdirSync, statSync, unlinkSync, renameSync, chmodSync } from "node:fs"
 import path from "node:path"
 import os from "node:os"
 import {
@@ -23,8 +23,13 @@ export const STORE_FILE = path.join(STORE_DIR, "rusherai-account.json")
 export function saveAccount(record) {
   try {
     mkdirSync(STORE_DIR, { recursive: true })
-    // The file holds a Firebase refresh token — owner-only (0600), not world-readable.
-    writeFileSync(STORE_FILE, JSON.stringify(record, null, 2), { encoding: "utf8", mode: 0o600 })
+    // The file holds a Firebase refresh token — owner-only (0600), not world-readable. A7: write
+    // tmp+rename (atomic, no half-written JSON on crash) and chmod explicitly (mode only applies on
+    // CREATE, so a pre-existing loose-permission file would otherwise stay readable).
+    const tmp = `${STORE_FILE}.${process.pid}.tmp`
+    writeFileSync(tmp, JSON.stringify(record, null, 2), { encoding: "utf8", mode: 0o600 })
+    try { chmodSync(tmp, 0o600) } catch { /* best effort */ }
+    renameSync(tmp, STORE_FILE)
   } catch { /* tools simply fall back to plugin-auth.json */ }
 }
 
@@ -83,18 +88,36 @@ async function sessionOf(ctx) {
 // P2-10: run a Firestore operation under a minted session; on a 401 (cached ID token revoked early or
 // clock skew) drop the cached token and re-mint ONCE, then retry. The refresh token is permanent, so a
 // 401 is not credential death. Reads/ledger writes before any credit are idempotent to retry.
+// A4: the host fetch can swallow AbortSignal, so a Firestore black hole would hang the tool past the
+// 55 s host deadline AND keep a claim lock held past the 60 s stale window (feeding the A1 double-claim
+// path). Bound the WHOLE operation — mint + op + one 401 re-mint retry — with a hard race gate at 50 s.
+const SESSION_OP_BUDGET_MS = 50_000
 async function withSession(ctx, op) {
   const account = requireAccount(ctx)
   const refreshToken = authRefresh(account)
-  let session = await sessionOf(ctx)
+  let timer
+  const gate = new Promise((_, reject) => {
+    timer = setTimeout(() => {
+      const e = new Error("Firestore 操作超时（50 s 硬预算，上游可能吞掉了取消信号）")
+      e.status = 504; e.code = "upstream_timeout"
+      reject(e)
+    }, SESSION_OP_BUDGET_MS)
+  })
+  const work = (async () => {
+    let session = await sessionOf(ctx)
+    try {
+      return await op(session)
+    } catch (error) {
+      if (error?.status !== 401) throw error
+      invalidateSession(refreshToken)
+      session = await sessionOf(ctx)
+      return await op(session)
+    }
+  })()
+  work.catch(() => { /* late rejection after the gate won must not be unhandled */ })
   try {
-    return await op(session)
-  } catch (error) {
-    if (error?.status !== 401) throw error
-    invalidateSession(refreshToken)
-    session = await sessionOf(ctx)
-    return await op(session)
-  }
+    return await Promise.race([work, gate])
+  } finally { clearTimeout(timer) }
 }
 
 // ---- chat availability --------------------------------------------------------------------
@@ -118,12 +141,13 @@ export async function pingModel(model, { fetchImpl = fetch, signal, timeoutMs = 
     let payload = {}
     try { payload = JSON.parse(text) } catch { payload = { raw: text.slice(0, 200) } }
     const message = payload?.error ?? payload?.message ?? ""
+    const msgText = typeof message === "string" ? message : JSON.stringify(message)
     return {
       model,
       ok: res.ok,
       status: res.status,
       ms: Date.now() - started,
-      ...(res.ok ? {} : { error: String(message).slice(0, 240) }),
+      ...(res.ok ? {} : { error: String(msgText).slice(0, 240) }),
     }
   })()
   probe.catch(() => { /* late rejection after the guard won must not be unhandled */ })
@@ -253,9 +277,10 @@ export async function balanceInfo(ctx = {}) {
     const { profile, created } = await ensureProfile({ idToken, uid, email, fetchImpl, signal })
     const summary = summarizeProfile(profile)
     let referrals = []
+    let invitesQueryError = null
     try {
       referrals = await runQuery({ collection: "referrals", field: "referrerUid", value: uid, idToken, limit: 20, fetchImpl, signal })
-    } catch { referrals = [] }
+    } catch (e) { invitesQueryError = String(e?.message ?? e) } // A6: failed read ≠ zero invites
     return {
       profile: summary,
       profileCreated: created,
@@ -263,6 +288,7 @@ export async function balanceInfo(ctx = {}) {
       referralLink: summary.referralCode ? `${SITE_ORIGIN}/?ref=${summary.referralCode}` : null,
       invites: referrals.length,
       invitees: referrals.slice(0, 10).map((r) => ({ name: r.newUserName ?? "", at: r.createdAt ?? 0 })),
+      ...(invitesQueryError ? { invitesQueryError } : {}),
       weeklyResetInMs: summary.msUntilReset,
     }
   })
@@ -277,12 +303,13 @@ export async function balanceInfo(ctx = {}) {
 // one bonus per recorded invitee from their own document. `claim` does exactly that.
 async function pendingInvites({ uid, idToken, profile, fetchImpl, signal }) {
   let rows = []
+  let queryError = null
   try {
     rows = await runQuery({ collection: "referrals", field: "referrerUid", value: uid, idToken, limit: 100, fetchImpl, signal })
-  } catch { rows = [] }
+  } catch (e) { queryError = String(e?.message ?? e) } // A6: a failed read is NOT "no invites"
   const claimed = new Set(Array.isArray(profile?.claimedRefs) ? profile.claimedRefs : [])
   const fresh = rows.filter((r) => r.newUserUid && !claimed.has(r.newUserUid))
-  return { rows, fresh, claimed }
+  return { rows, fresh, claimed, queryError }
 }
 
 export async function referralInfo({ code = "", action = "", ...ctx } = {}) {
@@ -297,6 +324,14 @@ async function referralInfoAuthed({ code, action, ctx, session }) {
   const summary = summarizeProfile(profile)
   const wanted = String(code ?? "").trim().toUpperCase().replace(/[^A-Z0-9]/g, "")
   const mode = String(action ?? "").trim().toLowerCase() || (wanted ? "redeem" : "info")
+  // A5: an unknown action (e.g. a typo "calim") used to fall through to the redeem branch and write
+  // the create-only ledger + bind referredBy — PERMANENT. Reject anything outside the enum instead of
+  // guessing intent (the schema enum is only the first line of defence; execute must re-validate).
+  if (!["info", "claim", "redeem"].includes(mode)) {
+    const err = new Error(`action 只能是 info / claim / redeem（收到 "${mode}"）；不猜测意图，以免误兑换造成不可逆绑定`)
+    err.code = "invalid_request"
+    throw err
+  }
 
   if (mode === "claim") {
     // Serialize read+commit across isolates with a per-uid lockfile, and RE-READ the profile inside
@@ -308,7 +343,14 @@ async function referralInfoAuthed({ code, action, ctx, session }) {
     return await withClaimLock(uid, async () => {
       const liveProfile = (await getDoc({ path: `users/${uid}`, idToken, fetchImpl, signal })) ?? profile
       const liveSummary = summarizeProfile(liveProfile)
-      const { rows, fresh, claimed } = await pendingInvites({ uid, idToken, profile: liveProfile, fetchImpl, signal })
+      const { rows, fresh, claimed, queryError } = await pendingInvites({ uid, idToken, profile: liveProfile, fetchImpl, signal })
+      if (queryError) {
+        // A6: never claim (or report "no invites") on a FAILED ledger read — surface the error so the
+        // caller retries instead of acting on a silently-empty result.
+        const err = new Error(`邀请流水查询失败，未领取（可重试）：${queryError}`)
+        err.code = "upstream_error"
+        throw err
+      }
       if (!fresh.length) {
         return {
           action: "claim",
@@ -354,7 +396,7 @@ async function referralInfoAuthed({ code, action, ctx, session }) {
   }
 
   if (mode === "info") {
-    const { rows, fresh } = await pendingInvites({ uid, idToken, profile, fetchImpl, signal })
+    const { rows, fresh, queryError } = await pendingInvites({ uid, idToken, profile, fetchImpl, signal })
     return {
       action: "info",
       ownCode: summary.referralCode,
@@ -363,6 +405,7 @@ async function referralInfoAuthed({ code, action, ctx, session }) {
       referralCount: summary.referralCount,
       invitees: rows.length,
       pendingClaim: fresh.length,
+      ...(queryError ? { invitesQueryError: queryError } : {}),
       rule: `每个有效邀请 +${REFERRAL_BONUS.toLocaleString("en-US")} tokens（邀请人自领：action=claim）`,
       usage: "兑换别人的邀请码：code=RUSHXXXXXX；领自己的邀请奖励：action=claim",
     }
@@ -396,11 +439,11 @@ async function referralInfoAuthed({ code, action, ctx, session }) {
   const existingLedger = await getDoc({ path: `referrals/${uid}`, idToken, fetchImpl, signal })
   let ledger = "written"
   if (existingLedger) {
-    // The ledger is create-only and permanent. If it already records a DIFFERENT inviter, binding a
-    // new code would fork ledger vs binding and let the wrong inviter claim the bonus (P1-B). Only a
-    // same-inviter retry is idempotent; a conflicting code is rejected, never silently re-bound.
-    if (existingLedger.referrerUid && existingLedger.referrerUid !== target.uid) {
-      const err = new Error(`这个账号已有一条指向其他邀请人的邀请流水（${existingLedger.referrerCode ?? existingLedger.referrerUid}），不能改绑到 ${wanted}；流水不可改写`)
+    // The ledger is create-only and permanent. If it already records a DIFFERENT inviter — or is
+    // malformed and records none (R4-4: binding then forks with NO inviter able to claim) — binding
+    // a new code would fork ledger vs binding (P1-B). Only a same-inviter retry is idempotent.
+    if (existingLedger.referrerUid !== target.uid) {
+      const err = new Error(`这个账号已有一条指向其他邀请人的邀请流水（${existingLedger.referrerCode ?? existingLedger.referrerUid ?? "邀请人字段缺失"}），不能改绑到 ${wanted}；流水不可改写`)
       err.code = "invalid_request"
       throw err
     }
@@ -439,19 +482,36 @@ async function referralInfoAuthed({ code, action, ctx, session }) {
 // Cross-isolate claim lock: the gateway spawns a fresh isolate per request, so an in-memory mutex
 // would not serialize two concurrent claims. An O_EXCL lockfile (per uid) does; a stale lock left by
 // a crashed isolate is reclaimed after CLAIM_LOCK_STALE_MS so a crash cannot deadlock claims forever.
-const CLAIM_LOCK_STALE_MS = 15_000
+// R4-3: the stale window must outlive the host tool deadline (55 s) or a LIVE slow claim gets
+// reclaimed; and release is TOKEN-CHECKED — a slow original holder whose lock was stale-reclaimed
+// must not delete the NEW holder's lock in its finally (the classic distributed-lock bug).
+const CLAIM_LOCK_STALE_MS = 60_000
 export async function withClaimLock(uid, fn) {
   const lockFile = path.join(os.tmpdir(), `magpie-rusherai-claim-${uid}.lock`)
+  const token = `${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2)}`
   let acquired = false
   for (let attempt = 0; attempt < 40 && !acquired; attempt++) {
-    try { writeFileSync(lockFile, `${process.pid} ${Date.now()}`, { flag: "wx" }); acquired = true } catch (e) {
+    try { writeFileSync(lockFile, token, { flag: "wx" }); acquired = true } catch (e) {
       if (e?.code !== "EEXIST") throw e
-      try { if (Date.now() - statSync(lockFile).mtimeMs > CLAIM_LOCK_STALE_MS) { unlinkSync(lockFile); continue } } catch { /* vanished */ }
+      try {
+        if (Date.now() - statSync(lockFile).mtimeMs > CLAIM_LOCK_STALE_MS) {
+          // A1: reclaim by ATOMIC rename, not stat→unlink. Only one waiter's rename succeeds; the
+          // losers' rename fails (ENOENT) and they re-poll, so two waiters can never both delete the
+          // stale file and both create a new lock (the stat→unlink cross-process double-entry race
+          // that let two claims into the critical section → double-credit).
+          const reclaim = `${lockFile}.reclaim.${token}`
+          try { renameSync(lockFile, reclaim); unlinkSync(reclaim); continue } catch { /* another waiter reclaimed first */ }
+        }
+      } catch { /* vanished */ }
       await new Promise((r) => setTimeout(r, 150))
     }
   }
   if (!acquired) { const err = new Error("领取正在进行中（另一个会话持有锁），请稍后重试"); err.code = "rate_limit"; throw err }
-  try { return await fn() } finally { try { unlinkSync(lockFile) } catch { /* already gone */ } }
+  try { return await fn() } finally {
+    // Only delete OUR lock: if a stale reclaim replaced it while fn ran slow, the file now carries
+    // the new holder's token and must survive.
+    try { if (readFileSync(lockFile, "utf8") === token) unlinkSync(lockFile) } catch { /* already gone */ }
+  }
 }
 
 export function formatHours(ms) {
