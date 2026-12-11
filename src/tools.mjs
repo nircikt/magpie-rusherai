@@ -56,7 +56,7 @@ export function loadAccount({ directory = "" } = {}) {
 function requireAccount(ctx) {
   const account = loadAccount({ directory: ctx?.directory ?? "" })
   if (!account || !authRefresh(account)) {
-    const err = new Error("还没有登录 RusherAI 账号：在 magpie 的 RusherAI 卡片里用「邮箱 + 密码」登录一次（只影响额度/签到/邀请，聊天本身免登录）")
+    const err = new Error("当前是匿名通道（聊天可用，但没有账号）：额度/签到/邀请需要一个 Firestore 账号，在 magpie 的 RusherAI 卡片里选「邮箱 + 密码」登录一次即可")
     err.code = "sign_in_required"
     throw err
   }
