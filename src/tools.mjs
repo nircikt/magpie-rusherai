@@ -154,21 +154,45 @@ export async function pingModel(model, { fetchImpl = fetch, signal, timeoutMs = 
     })
     const text = await res.text().catch(() => "")
     let payload = {}
-    try { payload = JSON.parse(text) } catch { payload = { raw: text.slice(0, 200) } }
+    let parsedJson = false
+    try { payload = JSON.parse(text); parsedJson = payload && typeof payload === "object" } catch { payload = { raw: text.slice(0, 200) } }
     const message = payload?.error ?? payload?.message ?? ""
     const msgText = typeof message === "string" ? message : JSON.stringify(message)
     // R6-P3: a 200 carrying an error envelope (CF challenge / hidden business error) is NOT a success.
     // ok must reflect the envelope, else the availability probe reports a false positive.
     const hasError = Boolean(payload?.error)
-    // R8-5 / R9-1 (N6 family): a 200 with NO content is not a working model either — the site's success
-    // frame always carries text. Counting an empty 200 as ok:true made the probe report a dead
-    // model as available. Use the SAME extractText shape list as the relay (choices/delta/message/
-    // content/text/response/output_text + array content) so any envelope the worker actually sends
-    // is judged by its real payload, not by a hand-rolled two-key check that could false-negative a
-    // legitimate choices-shaped reply. An unreadable (non-JSON) body keeps the old behaviour: res.ok decides.
-    const bodyIsJson = !("raw" in payload)
-    const hasContent = !bodyIsJson || Boolean(extractText(payload).trim())
-    const ok = res.ok && !hasError && hasContent
+    // R8-5 / R9-1 / R10-2 (N6 family): a 200 with NO content is not a working model either — the site's
+    // success frame always carries text. Use the SAME extractText shape list as the relay so any envelope
+    // the worker actually sends is judged by its real payload, not by a hand-rolled two-key check that
+    // could false-negative a legitimate choices-shaped reply.
+    // R10-2 closes the non-JSON blind spot: the old raw branch trusted res.ok for ANY unreadable body, so
+    // an EMPTY 200, a CF-challenge HTML page or an SSE stream of error frames all reported ok:true.
+    // Now a non-JSON body is only judged ok when it is SSE/plain carrying actual text and no error frame;
+    // JSON is judged by extractText exactly as before. text/html or other binary-ish types never count.
+    let textVerdict
+    if (parsedJson) {
+      textVerdict = Boolean(extractText(payload).trim())
+    } else {
+      // R10-2: only plain-text / SSE bodies are human-readable answers. text/html (CF challenge),
+      // unparsed JSON-ish garbage and empty bodies are never a working model. (An empty content-type
+      // is allowed through — some CDNs omit it — but the body still has to carry text.)
+      const ctype = String(res.headers?.get?.("content-type") ?? "").toLowerCase()
+      const isPlainOrSse = ctype === "" || ctype.includes("text/plain") || ctype.includes("event-stream")
+      if (!isPlainOrSse) {
+        textVerdict = false
+      } else {
+        // SSE or plain text: fold every `data:` frame and judge by extractText; any error frame fails.
+        const frames = [...text.matchAll(/^data:\s*(.+)$/gm)].map((m) => m[1]).filter((l) => l !== "[DONE]")
+        const framePayloads = []
+        let frameErr = ""
+        for (const f of frames) {
+          try { const p = JSON.parse(f); framePayloads.push(p); if (p?.error) frameErr = String(p.error) } catch { framePayloads.push({ raw: f }) }
+        }
+        const combined = framePayloads.length ? framePayloads : [{ text }]
+        textVerdict = !frameErr && combined.some((p) => extractText(p).trim())
+      }
+    }
+    const ok = res.ok && !hasError && textVerdict
     return {
       model,
       ok,
@@ -394,16 +418,19 @@ export async function balanceInfo(ctx = {}) {
 // one bonus per recorded invitee from their own document. `claim` does exactly that.
 async function pendingInvites({ uid, idToken, profile, fetchImpl, signal }) {
   let rows = []
+  let truncated = false
   let queryError = null
   try {
-    // R8-3: read the WHOLE ledger. A single limit:100 read saturated permanently after 100 invites:
+    // R8-3 / R9-2: read the WHOLE ledger. A single limit:100 read saturated permanently after 100 invites:
     // `fresh` went empty forever and the claim reported "every row already claimed" while invite
-    // #101+ was silently never credited. runQueryAll pages via pageToken and de-dupes.
-    rows = await runQueryAll({ collection: "referrals", field: "referrerUid", value: uid, idToken, fetchImpl, signal })
+    // #101+ was silently never credited. runQueryAll pages via a startAt document cursor and de-dupes.
+    const res = await runQueryAll({ collection: "referrals", field: "referrerUid", value: uid, idToken, fetchImpl, signal })
+    rows = res.rows
+    truncated = Boolean(res.truncated)
   } catch (e) { queryError = String(e?.message ?? e) } // A6: a failed read is NOT "no invites"
   const claimed = new Set(Array.isArray(profile?.claimedRefs) ? profile.claimedRefs : [])
   const fresh = rows.filter((r) => r.newUserUid && !claimed.has(r.newUserUid))
-  return { rows, fresh, claimed, queryError }
+  return { rows, fresh, claimed, queryError, truncated }
 }
 
 export async function referralInfo({ code = "", action = "", ...ctx } = {}) {
@@ -437,7 +464,7 @@ async function referralInfoAuthed({ code, action, ctx, session, opSignal }) {
     return await withClaimLock(uid, async () => {
       const liveProfile = (await getDoc({ path: `users/${uid}`, idToken, fetchImpl, signal })) ?? profile
       const liveSummary = summarizeProfile(liveProfile)
-      const { rows, fresh, claimed, queryError } = await pendingInvites({ uid, idToken, profile: liveProfile, fetchImpl, signal })
+      const { rows, fresh, claimed, queryError, truncated } = await pendingInvites({ uid, idToken, profile: liveProfile, fetchImpl, signal })
       if (queryError) {
         // A6: never claim (or report "no invites") on a FAILED ledger read — surface the error so the
         // caller retries instead of acting on a silently-empty result.
@@ -445,14 +472,18 @@ async function referralInfoAuthed({ code, action, ctx, session, opSignal }) {
         err.code = "upstream_error"
         throw err
       }
+      // R10-3: a capped read is not a complete read — say so instead of reporting "all claimed".
+      const truncatedNote = truncated
+        ? `（单次读取上限 1000 条，剩余邀请请再次执行 claim 领取）`
+        : ""
       if (!fresh.length) {
         return {
           action: "claim",
           claimed: 0,
           pending: rows.length,
           message: rows.length
-            ? `没有新的待领邀请（${rows.length} 条流水都已领过）`
-            : "名下还没有邀请流水：把你的邀请码发给别人，对方兑换后就能领",
+            ? `没有新的待领邀请（${rows.length} 条流水都已领过）${truncatedNote}`
+            : `名下还没有邀请流水：把你的邀请码发给别人，对方兑换后就能领${truncatedNote}`,
           profile: liveSummary,
         }
       }
@@ -484,13 +515,13 @@ async function referralInfoAuthed({ code, action, ctx, session, opSignal }) {
         bonus,
         claimable: fresh.map((f) => ({ uid: f.newUserUid, name: f.newUserName ?? "", at: f.createdAt ?? 0 })),
         profile: summarizeProfile({ ...liveProfile, ...fields }),
-        note: `邀请人自领：每个有效邀请 +${REFERRAL_BONUS.toLocaleString("en-US")} tokens（原子 increment 写回自己的 bonusTokens）`,
+        note: `邀请人自领：每个有效邀请 +${REFERRAL_BONUS.toLocaleString("en-US")} tokens（原子 increment 写回自己的 bonusTokens）${truncated ? "（单次读取上限 1000 条，剩余邀请请再次 claim）" : ""}`,
       }
     }, signal)
   }
 
   if (mode === "info") {
-    const { rows, fresh, queryError } = await pendingInvites({ uid, idToken, profile, fetchImpl, signal })
+    const { rows, fresh, queryError, truncated } = await pendingInvites({ uid, idToken, profile, fetchImpl, signal })
     // E2: "who invited me" — the bound code's public referralCodes/{code} doc carries the inviter's
     // display name. One extra read, only when this account is actually bound to an inviter.
     let invitedBy = null
@@ -509,6 +540,7 @@ async function referralInfoAuthed({ code, action, ctx, session, opSignal }) {
       referralCount: summary.referralCount,
       invitees: rows.length,
       pendingClaim: fresh.length,
+      ...(truncated ? { invitesTruncated: true } : {}),
       ...(invitedBy ? { invitedBy } : {}),
       ...(queryError ? { invitesQueryError: queryError } : {}),
       rule: `每个有效邀请 +${REFERRAL_BONUS.toLocaleString("en-US")} tokens（邀请人自领：action=claim）`,

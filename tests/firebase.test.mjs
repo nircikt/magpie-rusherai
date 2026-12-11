@@ -543,6 +543,25 @@ test("pingModel judges content through the relay's full envelope shapes, not two
   assert.equal(r2.ok, false, "an empty choices-shaped 200 must still report not-ok")
 })
 
+test("pingModel does not trust a non-JSON 200 body blindly — R10-2 closes the raw-branch hole", async () => {
+  // The old raw branch (JSON.parse failed → `raw` payload → res.ok decides) reported ok:true for
+  // empty bodies, CF-challenge HTML, and SSE streams of error frames. None of those are a live model.
+  const probes = [
+    ["empty 200 body", async () => new Response("", { status: 200, headers: { "content-type": "application/json" } })],
+    ["CF-challenge HTML", async () => new Response("<html>Just a moment...</html>", { status: 200, headers: { "content-type": "text/html" } })],
+    ["SSE error frames", async () => new Response('data:{"error":"unavailable for free"}\n\ndata:[DONE]\n\n', { status: 200, headers: { "content-type": "text/event-stream" } })],
+  ]
+  for (const [label, fetchImpl] of probes) {
+    const r = await pingModel("sol", { fetchImpl, timeoutMs: 1000 })
+    assert.equal(r.ok, false, `a 200 ${label} must not report ok:true`)
+  }
+  // A real SSE delta stream and a plain-text body DO count as content.
+  const sseOk = async () => new Response('data:{"choices":[{"delta":{"content":"pong"}}]}\n\ndata:[DONE]\n\n', { status: 200, headers: { "content-type": "text/event-stream" } })
+  assert.equal((await pingModel("sol", { fetchImpl: sseOk, timeoutMs: 1000 })).ok, true, "a real SSE delta stream is a live model")
+  const plainOk = async () => new Response("pong", { status: 200, headers: { "content-type": "text/plain" } })
+  assert.equal((await pingModel("sol", { fetchImpl: plainOk, timeoutMs: 1000 })).ok, true, "a plain-text answer counts as content")
+})
+
 test("statusInfo honours the host account, not the stored last-login; anonymous host shows none (R6-P3)", async () => {
   const dir = accountDir() // store: t@example.com / REFRESH-TOKEN-VALUE
   const fetchImpl = fakeFirestore({ profile: baseProfile() })

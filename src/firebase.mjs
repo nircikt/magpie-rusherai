@@ -310,13 +310,16 @@ export async function runQuery({ collection, field, op = "EQUAL", value, limit =
     orderBy: [{ field: { fieldPath: "__name__" }, direction: "ASCENDING" }],
     limit,
   }
-  // R9-2: continuation via the protocol-legal structuredQuery.startAfter cursor (a document
-  // reference for a __name__ ordering). R8-3 had invented a top-level `pageToken` request field
-  // and a `continueToken` response field — NEITHER exists in firestore v1 RunQueryRequest /
-  // RunQueryResponse, so production always read page 1 only and the mock tests were false-green.
-  // A cursor is also stable under concurrent writes: offset paging can skip a row that arrives
-  // between two pages, a startAfter cursor never does.
-  if (cursorAfter) structuredQuery.startAfter = [{ referenceValue: cursorAfter }]
+  // R9-2 / R10-1: continuation via the protocol-legal structuredQuery cursor. Firestore v1
+  // StructuredQuery has NO `startAfter` field (R9-2's guess) — the cursor type is
+  // `Cursor { values: [Value], before: boolean }` and "startAfter" semantics are expressed as
+  // `startAt: { values: [{referenceValue}], before: false }`. Google API JSON transcoding rejects
+  // unknown fields with 400, which made R9-2's paging a silent total failure for any ledger of
+  // >= 100 rows (a full page always triggers the next request). referenceValue is the full
+  // document name (`projects/.../databases/(default)/documents/...`), matching __name__ ordering.
+  // A cursor is stable under concurrent writes: offset paging can skip a row that arrives
+  // between two pages, a cursor never does.
+  if (cursorAfter) structuredQuery.startAt = { values: [{ referenceValue: cursorAfter }], before: false }
   const res = await fetchImpl(`${FIRESTORE}:runQuery`, {
     method: "POST",
     headers: { authorization: `Bearer ${idToken}`, "content-type": "application/json" },
@@ -339,25 +342,32 @@ export async function runQuery({ collection, field, op = "EQUAL", value, limit =
   return rows.filter((l) => l && l.document).map((l) => fromFirestore(l.document))
 }
 
-// R8-3 / R9-2 (O11 / Q6): page through the whole ledger with a startAfter document cursor. A single
+// R8-3 / R9-2 / R10-1 / R10-3 (O11 / Q6): page through the whole ledger with a startAt document cursor
+// (Cursor { values: [{referenceValue}], before: false } — the protocol-correct spelling; `startAfter`
+// does not exist in firestore v1 and made every full-page continuation fail with a 400). A single
 // limit:100 read permanently saturated after 100 invites: `fresh` went empty forever and the claim
 // reported "every row already claimed" while invite #101+ was silently never credited. Bounded by
 // maxPages/maxRows so a pathological backend can never spin; de-dup by document name is a final
-// guard against a ledger that shifts under the reader.
+// guard against a ledger that shifts under the reader. Returns {rows, truncated} so callers can
+// disclose a capped read instead of silently reporting it as complete (R10-3).
 export async function runQueryAll({ collection, field, op = "EQUAL", value, pageSize = 100, maxRows = 1000, idToken, fetchImpl = fetch, signal }) {
   const seen = new Map()
   let cursorAfter = null
+  let truncated = false
   for (let page = 0; page < 12; page++) {
     const batch = await runQuery({ collection, field, op, value, limit: pageSize, cursorAfter, idToken, fetchImpl, signal })
     for (const doc of batch) {
       const key = doc?._name ?? doc?.id ?? doc?.uid ?? doc?.newUserUid ?? JSON.stringify(doc)
       if (!seen.has(key)) seen.set(key, doc)
     }
-    if (batch.length < pageSize || seen.size >= maxRows) break
+    // R10-3: stop once we have maxRows rows — but flag that the ledger may continue beyond the cap.
+    const morePagesPossible = batch.length >= pageSize && seen.size >= maxRows
+    if (morePagesPossible) { truncated = true; break }
+    if (batch.length < pageSize) break
     cursorAfter = batch[batch.length - 1]?._name ?? null
     if (!cursorAfter) break
   }
-  return [...seen.values()]
+  return { rows: [...seen.values()], truncated }
 }
 
 // Referral codes are `RUSH` + 6 chars of the site's own alphabet (bundle `mw()`).

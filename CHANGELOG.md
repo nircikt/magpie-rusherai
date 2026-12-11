@@ -1,5 +1,26 @@
 # Changelog
 
+## 0.2.13
+
+### R10-1（P1）分页字段修正：`startAt {values, before}`，0.2.12 的 `startAfter` 在协议中不存在
+- 0.2.12 的 R9-2 修复引入了一个**协议中不存在的字段** `structuredQuery.startAfter`：firestore v1 的 `StructuredQuery` JSON 字段只有 `select/from/where/orderBy/startAt/endAt/offset/limit/findNearest`，而游标类型是 `Cursor { values: [Value], before: boolean }`——「startAfter」语义须表达为 `startAt: { values: [{referenceValue}], before: false }`。Google API JSON 转码对未知字段回 400，于是 ≥100 条邀请的账号，`runQueryAll` 必在第 2 页 400 硬失败——百条饱和以更糟的形态回归（旧版至少能领前 100 条）。
+- 修复：`startAt = { values: [{ referenceValue: cursorAfter }], before: false }`。`referenceValue`（文档全名 `projects/.../databases/(default)/documents/...`）与 `__name__` 排序自洽，值不变、仅包装纠正。
+- 测试教训固化：三个分页 mock 改为**协议忠实 mock**——按官方字段集拒绝任何未知顶层/`structuredQuery` 字段并回 400，与真实 API 的行为同构；断言 `startAfter` 不存在、`startAt.values[0].referenceValue` 与 `before===false` 正确。0.2.12 条目的「startAfter …协议合法」表述就此更正为虚构字段错误（同 R8-3 pageToken 假绿模式）。
+
+### R10-2（P2）pingModel 非 JSON 分支收紧：空正文/CF 挑战页/SSE 错误流不再判 ok
+- 旧 raw 分支（JSON.parse 失败 → `{raw}` → 信任 `res.ok`）让 R8-5 的「空正文 not-ok」、R7-7 的挑战页防线在探针侧失效：空字符串 200、text/html 挑战页、SSE 错误帧流全部报 `ok:true`——恰是 `rusherai_models`/`status probe` 这两个诊断工具唯一职责上的假阳。
+- 修复：解析改为显式 `parsedJson` 成功标志；非 JSON 正文仅在 `text/plain`/`event-stream`（或缺失 content-type）时才信，且须 `extractText` 能逐帧抽出正文、无错误帧；`text/html` 及未知类型直接判 not-ok。SSE 正常 delta 流、纯文本回答仍判 ok。
+
+### R10-3（P3）maxRows 截断如实披露：返回值带 `truncated`，claim/info 提示剩余
+- `runQueryAll` 改为返回 `{ rows, truncated }`：达 1000 行上限且仍有余页时 `truncated=true`。`referral claim` 成功文案与「无新待领」文案、以及 `info` 的 `invitesTruncated` 字段据此披露「单次读取上限 1000 条，剩余邀请请再次 claim」，不再把封顶值当全体低报/假报成功。
+
+### 文档订正
+- README §一「2 轮」改为与代码一致的 `rounds=1`（`relay.mjs` `RACE_ROUNDS=1`）；§七「46 用例」改为全量 129 用例。
+
+### 测试与自检
+- 新增 2 个回归（R10-2 三类假阳正文 + SSE/纯文本真阳、R10-3 1500 行截断标志），分页三测重写为协议忠实 mock。总计 **129/129**。
+- `scripts/check.mjs` 全过（258 项；动态计数随模型清单波动时为 254，均无 FAIL）；FFFD 扫描 0 命中。
+
 ## 0.2.12
 
 ### R9-1（P1）pingModel 判正文改走 relay 统一形状，消除假阴
