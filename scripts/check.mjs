@@ -113,6 +113,16 @@ try {
   const r6 = await mk6("https://x/v1/chat/completions", init6) // timeout with fresh refusal
   check(r6.status === 429 && Number(r6.headers.get("retry-after")) > 0, `超时+新鲜拒绝退避 429 而非 shelve 404（实际 ${r6.status}）`)
 
+  // R6-6: consecutive PURE timeouts (no refusal on record) must still establish cooldown, else a pool
+  // slower than the budget never cools and the gateway's 504 retry amplification runs unbounded.
+  let c6b = 0
+  const mk6b = createRelay({ fetchImpl: async () => { c6b++; return new Promise(() => {}) }, options: { race: 1, rounds: 1, grace: 0, deadline: 1200 }, state: { emptyStreak: 0, cooldownUntil: 0, lastRefusal: null } })
+  const a1 = await mk6b("https://x/v1/chat/completions", init6)
+  const a2 = await mk6b("https://x/v1/chat/completions", init6)
+  const before6b = c6b
+  const a3 = await mk6b("https://x/v1/chat/completions", init6)
+  check(a1.status === 504 && a2.status === 429 && a3.status === 429 && c6b === before6b, `连续纯超时建立冷却且第三回合即时零调用防 504 放大（${a1.status}→${a2.status}→${a3.status}, calls=${c6b}）`)
+
   // R6-2: auth-level maxConcurrency OVERRIDES the manifest (contract) — a stale 1 silently defeats D4.
   check(hooks.auth?.maxConcurrency === pkg.magpie?.maxConcurrency, `auth.maxConcurrency 与 manifest 一致（${hooks.auth?.maxConcurrency} vs ${pkg.magpie?.maxConcurrency}）`)
 

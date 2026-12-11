@@ -510,3 +510,23 @@ test("a slow pool timing out with a real refusal on record still cools down (eff
   assert.equal(t3.status, 429, "cooldown must back off without shelving the model")
   assert.equal(calls, before, "the third turn must be the instant cached cooldown verdict — zero upstream calls")
 })
+
+test("consecutive PURE timeouts (no refusal on record) still establish cooldown — bounds gateway 504 amplification (R6-6)", async () => {
+  // Live-exposed: a pool slower than the budget with no recent refusal never cooled down, so every
+  // request burned the full budget and the gateway retried 504 unbounded. A 50 s silence is refusal
+  // evidence (PROBE: successes ~4 s), so any empty turn feeds the streak.
+  let calls = 0
+  const fetchImpl = async () => { calls++; return new Promise(() => {}) } // always hangs past budget
+  const state = { emptyStreak: 0, cooldownUntil: 0, lastRefusal: null }
+  const relay = createRelay({ fetchImpl, options: { race: 1, rounds: 1, grace: 0, deadline: 1200 }, state })
+  const init = chatInit({ model: "sol", messages: [{ role: "user", content: "hi" }], stream: false })
+  const t1 = await relay("https://x/v1/chat/completions", init)
+  assert.equal(t1.status, 504, "the first pure timeout is an honest 504 (streak 1, nothing to quote)")
+  const t2 = await relay("https://x/v1/chat/completions", init)
+  assert.equal(t2.status, 429, "the second consecutive empty turn establishes cooldown and backs off")
+  assert.ok(Number(t2.headers.get("retry-after")) > 0, "429 must carry Retry-After")
+  const before = calls
+  const t3 = await relay("https://x/v1/chat/completions", init)
+  assert.equal(t3.status, 429, "cooldown verdict")
+  assert.equal(calls, before, "third turn is the instant cached verdict — zero upstream calls")
+})

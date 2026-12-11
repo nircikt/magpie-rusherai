@@ -410,10 +410,17 @@ export function createRelay({ fetchImpl, options = {}, state }) {
     // D1: a 404 here would make the host SHELF all 9 aliases (model-only error) and stop trying
     // for much longer than the cooldown — availability dropped ~3.4x. A 503/429 + Retry-After keeps
     // the model registered and tells the host to back off, then resume the probe when cooldown ends.
-    if (cooling && freshRefusal) {
+    // R6-6: cooldown can now be established from consecutive PURE timeouts (no refusal on record), so
+    // the eager verdict must fire on `cooling` alone — requiring freshRefusal here would skip it and
+    // race (width 1) every turn during a silence-established cooldown, re-burning the budget and the
+    // gateway's 504 amplification. Quote the real refusal when present, else the silence evidence.
+    if (cooling) {
       const wait = Math.max(1, Math.ceil((st.cooldownUntil - Date.now()) / 1000))
+      const detail = freshRefusal
+        ? `真实拒绝 ${new Date(freshRefusal.at).toISOString()}：${freshRefusal.text}`
+        : "近期连续满预算无应答，免费池排队/关闭"
       const e = new ApiError(429, "rate_limited",
-        `RusherAI: 免费池近期持续拒绝，退避 ${wait} s（真实拒绝 ${new Date(freshRefusal.at).toISOString()}：${freshRefusal.text}）`,
+        `RusherAI: 免费池近期持续拒绝，退避 ${wait} s（${detail}）`,
         { retryAfter: wait })
       return errorResponseOf(e)
     }
@@ -470,11 +477,13 @@ export function createRelay({ fetchImpl, options = {}, state }) {
       // Nothing came back in time. Report the deadline, and attach the last real upstream
       // refusal (with its timestamp) so the caller learns why instead of "no answer".
       const fresh = st.lastRefusal && Date.now() - st.lastRefusal.at < REFUSAL_TTL_MS
-      // Efficiency: a turn that timed out while a REAL refusal is on record is the same evidence the
-      // pool is shut as a clean 404 (the free pool's 404 p50 is 46 s, often slower than the 50 s
-      // budget). Feed the cooldown streak here too, otherwise a slow pool NEVER cools down and every
-      // request burns the full budget. Only the no-refusal pure timeout (504) leaves the streak alone.
-      if (fresh && !cooling) {
+      // R6-6: a full-budget silence IS refusal evidence — PROBE shows successes answer in ~4 s (one
+      // 37 s), so 50 s of nothing means the pool is refusing/shut, not a slow success. Feed the streak
+      // on ANY empty turn (not just ones quoting a refusal), else a pool slower than the budget NEVER
+      // cools down and the gateway's 504 retry amplification runs unbounded (live-exposed: 130 s with
+      // no verdict). The FIRST pure timeout still answers an honest 504 (streak 1, nothing to quote);
+      // the second consecutive empty turn establishes cooldown and every later turn is the instant 429.
+      if (!cooling) {
         st.emptyStreak += 1
         if (st.emptyStreak >= 2) { st.cooldownUntil = Date.now() + COOLDOWN_MS; st.emptyStreak = 0 }
         persist()
@@ -483,13 +492,12 @@ export function createRelay({ fetchImpl, options = {}, state }) {
       const message = fresh
         ? `RusherAI: ${seconds} s 内上游没有应答（免费池会排队）。最近一次真实拒绝（${new Date(st.lastRefusal.at).toISOString()}）：${st.lastRefusal.text}`
         : `RusherAI: ${seconds} s 内上游没有应答，也没有可引用的最近拒绝记录。`
-      // R6-3: a timeout with a fresh refusal on record is a BACKOFF signal, not a definitive model
-      // verdict — this turn got no answer, so claiming 404 model_unavailable would SHELF all 9
-      // aliases (the exact ~3.4x availability loss D1 removed from the cooling path). Return 429 +
-      // Retry-After so the host keeps the models registered and resumes when the pool recovers. The
-      // streak still feeds above, so cooldown establishes and the next turn is the instant verdict.
-      if (fresh) {
-        const wait = st.cooldownUntil > Date.now() ? Math.max(1, Math.ceil((st.cooldownUntil - Date.now()) / 1000)) : 2
+      // R6-3: back off (429 + Retry-After), never a 404 that shelves all 9 aliases (the ~3.4x
+      // availability loss D1 removed). Applies once a refusal is on record OR cooldown has established
+      // from consecutive empty turns; the host keeps the models registered and resumes when it recovers.
+      const nowCooling = st.cooldownUntil > Date.now()
+      if (fresh || nowCooling) {
+        const wait = nowCooling ? Math.max(1, Math.ceil((st.cooldownUntil - Date.now()) / 1000)) : 2
         return errorResponseOf(new ApiError(429, "rate_limited", message, { retryAfter: wait }))
       }
       return errorResponseOf(new ApiError(504, CODES_TIMEOUT, message))
