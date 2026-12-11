@@ -1,5 +1,39 @@
 # Changelog
 
+## 0.2.14
+
+### R11-1（P1）邀请续领：显式游标续页，0.2.13 的「再次 claim」是一句空话
+- 0.2.13 的 R10-3 披露了「单次读取上限 1000 条，剩余邀请请再次执行 claim 领取」，但**再次 claim 并不会读到第 1001 行**：每次 claim 都从首行开始扫描、封顶 1000 行，已领过的行被 `claimedRefs` 过滤成 `fresh=[]`，于是永远回「都已领过」，1001+ 的邀请永久不可达。审计实测（1500 行静态 ledger）：pass1 `claimed=1000`，pass2 `claimed=0` 且仍提示「再次 claim」。
+- 修复：`runQueryAll` 支持**显式续页**——新增入参 `cursorAfter` 与返回 `nextCursor`（= 最后一个实际返回文档的完整 `_name`，原样传回即从该文档之后继续，`startAt{values:[{referenceValue}],before:false}`，不跳行不重复）。`referral` 工具新增可选 `cursor` 参数（校验必须是本项目 `referrals/` 完整文档 name，否则 `invalid_request` 且在**任何 Firestore 读取之前**失败），`info`/`claim`（含 `fresh` 为空的分支）都回 `truncated` + `nextCursor` + 明确续页提示。
+- 游标**不写入 profile**：新邀请可插入到 `__name__` 序的任意位置，落盘游标会跳过插入点之前的行；每次新扫描仍从首行开始，只有调用方显式续页才用游标。
+- 实测对照（`git show HEAD:src/firebase.mjs` 临时副本探针）：旧 pass2 `head=inv0`（重扫头部，1001+ 不可达）→ 新 pass2 `head=inv1000, hasInv1000=true`。
+
+### R11-2（P2）分页边界：不再超读、不再把 12 页耗尽谎报成完整
+- 每页 `limit` 收缩为 `min(pageSize, maxRows - seen.size)`：pageSize=300/maxRows=1000 旧版返回 **1200 行**（超读 200），现为 `[300,300,300,100]` 恰好 1000。
+- 只有**短页/空页**才证明读完：旧版 `pageSize=1` 读到第 12 页就停却回 `truncated=false`（100 行只读到 12 行、88 行静默丢失）；现在 12 页耗尽一律 `truncated=true`，缺 `_name`（无法生成续页游标）时也如实标不完整而非谎报完整。
+- 恰好 1000 行仍**保守**报 `truncated=true`（不发探测页，保住 12 页硬预算）；带 `nextCursor` 再读一页得空即证明完整。
+
+### R11-3（P2）pingModel 复用 relay 的 SSE 解析器，消除四类假阳/假阴
+- 旧实现用 `/^data:\s*(.+)$/gm` 手搓分帧：`\s*` 会跨行吞掉下一行（空 `data:` 行把下一条真 `{"content":"pong"}` 当自己的载荷），`$` 在 `\r` 前不匹配（`[DONE]\r` 永不被识别为终止符）。另有：只有 `[DONE]` 的流被 `[{text}]` 兜底判成 `ok:true`；HTML 正文在 `text/plain` 或缺失 content-type 时被当成模型答案。
+- 修复：改用 `relay.mjs` 的 `sseEvents`（CRLF 安全、跳过空 data/keepalive、遇 `[DONE]` 终止），探针与转发路径共用同一解析器；HTML 文档（`<!doctype`/`<html`/`<div` 等开头）无论 content-type 一律判非正文；错误帧保留**真实错误文案**（字符串或 `{message}` 对象），不再笼统回「响应为空」。
+
+### R11-4（P2）邀请奖励按邀请人去重：一个邀请人只发一次奖励
+- `fresh` 只对 `claimedRefs` 去重、不对**批内**去重。站点正常把 ledger 文档 id 设为被邀请人 uid（一邀请人一行），但规则允许任意字段：两条不同文档名携带同一 `newUserUid` 时 `fresh.length=2` → `bonusTokens +10M` / `referralCount +2`，而 `arrayUnion` 把 refs 去重成一条——行看起来已领、奖励却已双倍。现按 `newUserUid` 批内去重，一个邀请人一条。
+
+### R11-5（P2）首登半写自愈：先写码再写档案，空码档案就地修复
+- 旧顺序先 PATCH `users/{uid}` 再 PATCH `referralCodes/{code}`：若第二步失败，档案永久指向一个**不存在的邀请码**，而之后每次 `ensureProfile` 都因 `existing` 立即返回，再也不会补写——该账号的邀请码永远无法被兑换。
+- 修复：倒序写入（先码后档案），失败只留「什么都没有」（干净重试）或一个属于本 uid 的孤儿码文档（无害）；另对 `referralCode` 为空的档案就地补码（该字段已在读到的文档里，零额外读）。
+
+### 文档订正
+- README §五 5xx 行：改为「默认不重试（`rounds=1`），显式 ≥2 才再竞速一轮」——原文「重试一次」与 `RACE_ROUNDS=1` 矛盾。
+- README §五 `ledger` 说明：原文称失败时「`ledger` 字段显示 `failed: 403`」，实际是**抛错**（`upstream_error: 邀请流水写入失败…可重试`），`ledger` 只会是 `written`/`exists`。
+- README §三 `thinking`/`deepSearch`：原文「开着更慢且更易 404」与实测不符（无可测影响），改为如实描述透传。
+- README §七 测试命令与计数：改为 `node --test tests/*.test.mjs` / 全量 143 用例（原文漏了 `tests/tools.test.mjs`）。
+
+### 测试与自检
+- 新增 14 个回归（分页续页 7 项：边界/非整除页/12 页耗尽/缺失游标/2001 行两次续页/空 fresh 续页/info 非法 cursor 6 类；pingModel 4 项：DONE-only、HTML 伪装、错误文案、CRLF 空 data；ensureProfile 2 项：写入顺序、空码自愈；奖励去重 1 项）。总计 **143/143**。
+- 活体协议对照（真 Firestore）：`startAt{values,before:false}` → HTTP 200 接受；0.2.12 虚构的 `startAfter[{referenceValue}]` → HTTP 400 拒绝。
+
 ## 0.2.13
 
 ### R10-1（P1）分页字段修正：`startAt {values, before}`，0.2.12 的 `startAfter` 在协议中不存在

@@ -418,11 +418,12 @@ export const RusherAIPlugin = async (ctx = {}, options = {}) => {
           properties: {
             action: { type: "string", enum: ["info", "claim", "redeem"], description: "info 查状态 / claim 领自己名下的邀请奖励 / redeem 兑换别人的码" },
             code: { type: "string", pattern: "^RUSH[A-Z0-9]{6}$", description: "要兑换的邀请码，形如 RUSHXXXXXX" },
+            cursor: { type: "string", pattern: "^projects/aichat-1a829/databases/\\(default\\)/documents/referrals/[^/\\s]+$", description: "info/claim 截断时，把返回的 nextCursor 原样传入以继续；省略会从首行重新读取" },
           },
           additionalProperties: false,
         },
         async execute(args = {}, ctx = {}) {
-          return await referralInfo({ code: args.code ?? "", action: args.action ?? "", ...toolCtx(), signal: ctx.abort })
+          return await referralInfo({ code: args.code ?? "", action: args.action ?? "", cursor: args.cursor ?? "", ...toolCtx(), signal: ctx.abort })
         },
       },
     },

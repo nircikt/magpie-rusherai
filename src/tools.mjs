@@ -15,7 +15,7 @@ import {
   patchDoc, refreshSession, runQuery, runQueryAll, summarizeProfile, toFirestore,
 } from "./firebase.mjs"
 import { CHAT_ENDPOINT, MODEL_IDS, SITE_ORIGIN, WORKER_ORIGIN, isKnownModel } from "./provider.mjs"
-import { USER_AGENT, extractText } from "./relay.mjs"
+import { USER_AGENT, extractText, sseEvents } from "./relay.mjs"
 
 export const STORE_DIR = path.join(os.homedir(), ".config", "magpie")
 export const STORE_FILE = path.join(STORE_DIR, "rusherai-account.json")
@@ -141,6 +141,11 @@ export async function pingModel(model, { fetchImpl = fetch, signal, timeoutMs = 
   const started = Date.now()
   const abort = AbortSignal.timeout(timeoutMs)
   const combined = signal ? AbortSignal.any([signal, abort]) : abort
+  // R11: reuse the relay's SSE parser instead of a hand-rolled regex. sseEvents splits lines
+  // (CRLF-safe via trim), skips empty `data:` payloads and keepalive comments, and stops at
+  // [DONE] — the old /^data:\s*(.+)$/gm let \s* span newlines (an empty `data:   \r\n` swallowed
+  // the NEXT line as its payload) and left a trailing \r on "[DONE]\r" so the terminator was
+  // never filtered. Shared parser keeps probe and relay framing consistent.
   // The host fetch can swallow AbortSignal (recon), so a slow refusal would otherwise hang past the
   // tool deadline. Race the whole probe against a hard timer that always settles (P2-11).
   let timer
@@ -152,44 +157,67 @@ export async function pingModel(model, { fetchImpl = fetch, signal, timeoutMs = 
       body: JSON.stringify({ messages: [{ role: "user", content: "ping" }], modelId: model, thinking: false, deepSearch: false, stream: false }),
       signal: combined,
     })
-    const text = await res.text().catch(() => "")
-    let payload = {}
-    let parsedJson = false
-    try { payload = JSON.parse(text); parsedJson = payload && typeof payload === "object" } catch { payload = { raw: text.slice(0, 200) } }
-    const message = payload?.error ?? payload?.message ?? ""
-    const msgText = typeof message === "string" ? message : JSON.stringify(message)
-    // R6-P3: a 200 carrying an error envelope (CF challenge / hidden business error) is NOT a success.
-    // ok must reflect the envelope, else the availability probe reports a false positive.
-    const hasError = Boolean(payload?.error)
-    // R8-5 / R9-1 / R10-2 (N6 family): a 200 with NO content is not a working model either — the site's
-    // success frame always carries text. Use the SAME extractText shape list as the relay so any envelope
-    // the worker actually sends is judged by its real payload, not by a hand-rolled two-key check that
-    // could false-negative a legitimate choices-shaped reply.
-    // R10-2 closes the non-JSON blind spot: the old raw branch trusted res.ok for ANY unreadable body, so
-    // an EMPTY 200, a CF-challenge HTML page or an SSE stream of error frames all reported ok:true.
-    // Now a non-JSON body is only judged ok when it is SSE/plain carrying actual text and no error frame;
-    // JSON is judged by extractText exactly as before. text/html or other binary-ish types never count.
-    let textVerdict
-    if (parsedJson) {
-      textVerdict = Boolean(extractText(payload).trim())
+    const ctype = String(res.headers?.get?.("content-type") ?? "").toLowerCase()
+    // Judge an SSE body through sseEvents: any error frame fails with its REAL message (string or
+    // {message} object, same shape the relay reads); content frames are judged by extractText.
+    // No frames / no text is a failure with a specific reason — never framed as a generic "empty".
+    const judgeSse = async (sseRes) => {
+      let sawFrame = false
+      let sawText = false
+      let frameErr = ""
+      for await (const data of sseEvents(sseRes, combined)) {
+        sawFrame = true
+        let obj
+        try { obj = JSON.parse(data) } catch { continue }
+        const errText = typeof obj?.error === "string" ? obj.error : obj?.error?.message || (obj?.error ? JSON.stringify(obj.error) : "")
+        if (errText) { frameErr = String(errText); break }
+        if (extractText(obj).trim()) sawText = true
+      }
+      if (frameErr) return { textVerdict: false, verdictNote: frameErr }
+      if (sawText) return { textVerdict: true, verdictNote: "" }
+      return { textVerdict: false, verdictNote: sawFrame ? "SSE 帧没有正文内容（只有 role/usage 等空帧）" : "SSE 流没有内容帧（只有 [DONE]/keepalive/空 data）" }
+    }
+    let textVerdict = false
+    let verdictNote = ""
+    let msgText = ""
+    let hasError = false
+    if (ctype.includes("event-stream")) {
+      ({ textVerdict, verdictNote } = await judgeSse(res))
     } else {
-      // R10-2: only plain-text / SSE bodies are human-readable answers. text/html (CF challenge),
-      // unparsed JSON-ish garbage and empty bodies are never a working model. (An empty content-type
-      // is allowed through — some CDNs omit it — but the body still has to carry text.)
-      const ctype = String(res.headers?.get?.("content-type") ?? "").toLowerCase()
-      const isPlainOrSse = ctype === "" || ctype.includes("text/plain") || ctype.includes("event-stream")
-      if (!isPlainOrSse) {
-        textVerdict = false
+      const text = await res.text().catch(() => "")
+      let payload = null
+      try { payload = JSON.parse(text) } catch { /* non-JSON body */ }
+      const parsedJson = payload && typeof payload === "object"
+      if (parsedJson) {
+        const message = payload?.error ?? payload?.message ?? ""
+        msgText = typeof message === "string" ? message : JSON.stringify(message)
+        // R6-P3: a 200 carrying an error envelope (CF challenge / hidden business error) is NOT a
+        // success. ok must reflect the envelope, else the probe reports a false positive.
+        hasError = Boolean(payload?.error)
+        // R8-5 / R9-1 (N6 family): judge by the SAME extractText shape list as the relay, so any
+        // envelope the worker actually sends is judged by its real payload (choices included).
+        textVerdict = Boolean(extractText(payload).trim())
+        if (!textVerdict && !hasError) verdictNote = "上游 JSON 正文没有内容"
       } else {
-        // SSE or plain text: fold every `data:` frame and judge by extractText; any error frame fails.
-        const frames = [...text.matchAll(/^data:\s*(.+)$/gm)].map((m) => m[1]).filter((l) => l !== "[DONE]")
-        const framePayloads = []
-        let frameErr = ""
-        for (const f of frames) {
-          try { const p = JSON.parse(f); framePayloads.push(p); if (p?.error) frameErr = String(p.error) } catch { framePayloads.push({ raw: f }) }
+        // R10-2: only plain-text / SSE bodies are human-readable answers; text/html or other
+        // binary-ish types never count. An empty content-type is allowed through (some CDNs omit
+        // it) but the body still has to carry real text.
+        const isPlainOrSse = ctype === "" || ctype.includes("text/plain")
+        // R11: an HTML document is a challenge/error page even when it arrives as text/plain or
+        // with NO content-type — the old raw fallback [{text}] counted the markup itself as an answer.
+        const looksLikeHtml = /^\s*(?:<!doctype\s+html|<!--|<\s*(?:html|head|body|script|title|meta|div|span|iframe|form|p)\b)/i.test(text)
+        if (!isPlainOrSse) {
+          verdictNote = `上游返回非 JSON 正文（${ctype || "未知类型"}），疑似挑战页/错误页`
+        } else if (looksLikeHtml) {
+          verdictNote = "上游返回 HTML 页面（疑似 CF 挑战/错误页），不是模型正文"
+        } else if (/(?:^|\r?\n)[ \t]*(?:data:|:)/.test(text)) {
+          // SSE framing under a missing/plain content-type: same sseEvents verdict as above.
+          ({ textVerdict, verdictNote } = await judgeSse(new Response(text)))
+        } else {
+          textVerdict = Boolean(text.trim())
+          if (!textVerdict) verdictNote = "上游正文为空"
+          else if (!res.ok) verdictNote = text.trim() // a non-2xx plain refusal: quote the real body
         }
-        const combined = framePayloads.length ? framePayloads : [{ text }]
-        textVerdict = !frameErr && combined.some((p) => extractText(p).trim())
       }
     }
     const ok = res.ok && !hasError && textVerdict
@@ -198,7 +226,7 @@ export async function pingModel(model, { fetchImpl = fetch, signal, timeoutMs = 
       ok,
       status: res.status,
       ms: Date.now() - started,
-      ...(ok ? {} : { error: String(msgText).slice(0, 240) || (res.ok && !hasError ? "响应为空（无正文）" : "") }),
+      ...(ok ? {} : { error: String(msgText || verdictNote || (res.ok ? "" : `HTTP ${res.status}`)).slice(0, 240) }),
     }
   })()
   probe.catch(() => { /* late rejection after the guard won must not be unhandled */ })
@@ -292,23 +320,48 @@ export async function modelsInfo({ models, ...ctx } = {}) {
 
 // ---- allowance / check-in -----------------------------------------------------------------
 
-export async function ensureProfile({ idToken, uid, email, displayName, fetchImpl = fetch, signal }) {
+export async function ensureProfile({ idToken, uid, email, displayName, fetchImpl = fetch, signal, repairCode = false }) {
   const existing = await getDoc({ path: `users/${uid}`, idToken, fetchImpl, signal })
-  if (existing) return { profile: existing, created: false }
+  if (existing) {
+    // R11 (audit-r11): a profile whose referralCode is empty/missing is a half-written document.
+    // Repair it IN PLACE — but only when the caller asks (the referral tool, where the code is
+    // actually surfaced). The quota/checkin hot paths must stay read-only and single-read: repairing
+    // there would turn a code-less profile into 8 extra doc reads and a thrown collision error, which
+    // the usage catch turns into an EMPTY quota card (caught by scripts/check.mjs).
+    // The other half-state — profile has a code whose referralCodes/{code} never landed — can no
+    // longer be CREATED: the write order below lands the code first.
+    const code = String(existing.referralCode ?? "").trim()
+    if (code || !repairCode) return { profile: existing, created: false }
+    const repaired = await claimCode({ uid, idToken, displayName: existing.displayName ?? "", fetchImpl, signal })
+    await patchDoc({ path: `referralCodes/${repaired}`, fields: { uid, displayName: existing.displayName ?? "", photoURL: "", createdAt: Date.now() }, idToken, fetchImpl, signal })
+    const profile = { ...existing, referralCode: repaired }
+    await patchDoc({ path: `users/${uid}`, fields: { referralCode: repaired }, idToken, fetchImpl, signal })
+    return { profile, created: false, repairedCode: repaired }
+  }
   // R7-9: a random referral code can collide with an existing one; blindly upserting referralCodes/{code}
   // would overwrite another user's {uid} and steal their future invites. Check existence and regenerate
   // on collision (bounded); reuse a code already owned by this uid, never clobber a different owner.
-  let code = null
+  const code = await claimCode({ uid, idToken, displayName: displayName || (email ? email.split("@")[0] : "Member"), fetchImpl, signal })
+  const profile = initialProfile({ uid, email, displayName, referralCode: code })
+  // R11 (audit-r11): write referralCodes/{code} FIRST, then users/{uid}. The old order left a
+  // permanent half-state: if the code write failed after the profile landed, every later call saw
+  // `existing` and returned, so the account pointed at a code that did not exist and no invite could
+  // ever be redeemed. With this order a failure leaves either nothing (clean retry) or an orphan code
+  // document owned by this uid — harmless, since a redeemer still binds to a real uid.
+  await patchDoc({ path: `referralCodes/${code}`, fields: { uid, displayName: profile.displayName, photoURL: "", createdAt: profile.createdAt }, idToken, fetchImpl, signal })
+  await patchDoc({ path: `users/${uid}`, fields: profile, idToken, fetchImpl, signal })
+  return { profile, created: true }
+}
+
+// Pick a referral code that is free or already owned by this uid (bounded retries). Extracted so the
+// create path and the half-written-profile repair share one collision policy.
+async function claimCode({ uid, idToken, displayName, fetchImpl, signal }) {
   for (let attempt = 0; attempt < 8; attempt++) {
     const candidate = makeReferralCode()
     const holder = await getDoc({ path: `referralCodes/${candidate}`, idToken, fetchImpl, signal })
-    if (!holder || holder.uid === uid) { code = candidate; break }
+    if (!holder || holder.uid === uid) return candidate
   }
-  if (!code) throw Object.assign(new Error("referral_code_collision: 无法生成唯一邀请码（已达重试上限）"), { status: 502 })
-  const profile = initialProfile({ uid, email, displayName, referralCode: code })
-  await patchDoc({ path: `users/${uid}`, fields: profile, idToken, fetchImpl, signal })
-  await patchDoc({ path: `referralCodes/${code}`, fields: { uid, displayName: profile.displayName, photoURL: "", createdAt: profile.createdAt }, idToken, fetchImpl, signal })
-  return { profile, created: true }
+  throw Object.assign(new Error("referral_code_collision: 无法生成唯一邀请码（已达重试上限）"), { status: 502 })
 }
 
 // The site has no daily endpoint: the "activity" is a 7-day allowance window that the client
@@ -416,32 +469,53 @@ export async function balanceInfo(ctx = {}) {
 // invitee cannot credit the inviter. `referrals/{id}` is create-only and its id must equal
 // the caller's uid. What stays possible, and what the site intends, is: the inviter claims
 // one bonus per recorded invitee from their own document. `claim` does exactly that.
-async function pendingInvites({ uid, idToken, profile, fetchImpl, signal }) {
+// R12: an explicit resume cursor for capped reads. The 0.2.13 claim re-read the ledger from the FIRST
+// row every time, so with >1000 invites rows 1001+ were permanently invisible — repeated claims only
+// re-scanned the same first 1000. pendingInvites now forwards `cursor` (a referrals document's full
+// name, from a previous nextCursor) into runQueryAll's initial cursorAfter and hands back the fresh
+// nextCursor + truncated so the caller can continue exactly where the scan stopped. The cursor is
+// NEVER persisted in the profile: new invites can be inserted anywhere in __name__ order, so a stored
+// cursor would skip rows inserted before it; each new scan starts from the head unless the caller
+// explicitly continues a truncated read.
+async function pendingInvites({ uid, idToken, profile, fetchImpl, signal, cursor = null }) {
   let rows = []
   let truncated = false
+  let nextCursor = null
   let queryError = null
   try {
     // R8-3 / R9-2: read the WHOLE ledger. A single limit:100 read saturated permanently after 100 invites:
     // `fresh` went empty forever and the claim reported "every row already claimed" while invite
     // #101+ was silently never credited. runQueryAll pages via a startAt document cursor and de-dupes.
-    const res = await runQueryAll({ collection: "referrals", field: "referrerUid", value: uid, idToken, fetchImpl, signal })
+    const res = await runQueryAll({ collection: "referrals", field: "referrerUid", value: uid, cursorAfter: cursor, idToken, fetchImpl, signal })
     rows = res.rows
     truncated = Boolean(res.truncated)
+    nextCursor = res.nextCursor ?? null
   } catch (e) { queryError = String(e?.message ?? e) } // A6: a failed read is NOT "no invites"
   const claimed = new Set(Array.isArray(profile?.claimedRefs) ? profile.claimedRefs : [])
-  const fresh = rows.filter((r) => r.newUserUid && !claimed.has(r.newUserUid))
-  return { rows, fresh, claimed, queryError, truncated }
+  // R11 (audit-r11 P5): de-dupe WITHIN the batch by newUserUid, not just against claimedRefs. The
+  // ledger doc id is normally the invitee's uid, so one invitee = one row; but the rules allow any
+  // field, and two distinct doc names carrying the same newUserUid used to yield fresh.length=2 →
+  // bonus +10M / referralCount +2 for a single invitee (arrayUnion deduped the refs, so the row
+  // looked claimed while the bonus stayed doubled). Keep the first row per invitee.
+  const fresh = []
+  const seenFresh = new Set()
+  for (const r of rows) {
+    if (!r.newUserUid || claimed.has(r.newUserUid) || seenFresh.has(r.newUserUid)) continue
+    seenFresh.add(r.newUserUid)
+    fresh.push(r)
+  }
+  return { rows, fresh, claimed, queryError, truncated, nextCursor }
 }
 
-export async function referralInfo({ code = "", action = "", ...ctx } = {}) {
-  return await withSession(ctx, (session, opSignal) => referralInfoAuthed({ code, action, ctx, session, opSignal }))
+export async function referralInfo({ code = "", action = "", cursor = "", ...ctx } = {}) {
+  return await withSession(ctx, (session, opSignal) => referralInfoAuthed({ code, action, cursor, ctx, session, opSignal }))
 }
 
-async function referralInfoAuthed({ code, action, ctx, session, opSignal }) {
+async function referralInfoAuthed({ code, action, cursor = "", ctx, session, opSignal }) {
   const { idToken, uid, email } = session
   const fetchImpl = ctx.fetchImpl ?? fetch
   const signal = opSignal ?? ctx.signal
-  const { profile } = await ensureProfile({ idToken, uid, email, fetchImpl, signal })
+  const { profile } = await ensureProfile({ idToken, uid, email, fetchImpl, signal, repairCode: true })
   const summary = summarizeProfile(profile)
   const wanted = String(code ?? "").trim().toUpperCase().replace(/[^A-Z0-9]/g, "")
   const mode = String(action ?? "").trim().toLowerCase() || (wanted ? "redeem" : "info")
@@ -450,6 +524,19 @@ async function referralInfoAuthed({ code, action, ctx, session, opSignal }) {
   // guessing intent (the schema enum is only the first line of defence; execute must re-validate).
   if (!["info", "claim", "redeem"].includes(mode)) {
     const err = new Error(`action 只能是 info / claim / redeem（收到 "${mode}"）；不猜测意图，以免误兑换造成不可逆绑定`)
+    err.code = "invalid_request"
+    throw err
+  }
+
+  // R12: validate the continuation cursor before the ledger query. info and claim may resume a
+  // previously truncated scan; redeem never pages a ledger so a cursor there is meaningless.
+  const prefix = "projects/aichat-1a829/databases/(default)/documents/referrals/"
+  if (typeof cursor !== "string" || (cursor && (!cursor.startsWith(prefix) || !/^[^/\s]+$/.test(cursor.slice(prefix.length))))) {
+    throw Object.assign(new Error("cursor 无效：请原样传入本项目 referrals 完整文档 name（上次的 nextCursor）"), { code: "invalid_request" })
+  }
+  const cursorArg = cursor || null
+  if (cursorArg && mode === "redeem") {
+    const err = new Error("cursor 只用于 info / claim 的续页读取，redeem 不接受 cursor")
     err.code = "invalid_request"
     throw err
   }
@@ -464,7 +551,7 @@ async function referralInfoAuthed({ code, action, ctx, session, opSignal }) {
     return await withClaimLock(uid, async () => {
       const liveProfile = (await getDoc({ path: `users/${uid}`, idToken, fetchImpl, signal })) ?? profile
       const liveSummary = summarizeProfile(liveProfile)
-      const { rows, fresh, claimed, queryError, truncated } = await pendingInvites({ uid, idToken, profile: liveProfile, fetchImpl, signal })
+      const { rows, fresh, claimed, queryError, truncated, nextCursor } = await pendingInvites({ uid, idToken, profile: liveProfile, fetchImpl, signal, cursor: cursorArg })
       if (queryError) {
         // A6: never claim (or report "no invites") on a FAILED ledger read — surface the error so the
         // caller retries instead of acting on a silently-empty result.
@@ -472,19 +559,25 @@ async function referralInfoAuthed({ code, action, ctx, session, opSignal }) {
         err.code = "upstream_error"
         throw err
       }
-      // R10-3: a capped read is not a complete read — say so instead of reporting "all claimed".
-      const truncatedNote = truncated
-        ? `（单次读取上限 1000 条，剩余邀请请再次执行 claim 领取）`
+      // R10-3 / R12: a capped read is not a complete read — say so, and say HOW to continue. A blind
+      // re-claim without the cursor re-scans the same first 1000 rows forever (rows 1001+ stay
+      // invisible); the returned nextCursor is the only way past the cap.
+      const continueHint = truncated && nextCursor
+        ? `本次读取已截断，后续流水尚未确认：请带 cursor="${nextCursor}" 再次执行 claim 续页领取（不要不带 cursor 盲目重试）`
         : ""
+      const truncatedNote = truncated ? (continueHint ? `（${continueHint}）` : "（单次读取达上限且无法续页：读取不完整）") : ""
       if (!fresh.length) {
         return {
           action: "claim",
           claimed: 0,
           pending: rows.length,
           message: rows.length
-            ? `没有新的待领邀请（${rows.length} 条流水都已领过）${truncatedNote}`
+            ? `本次读取范围内没有新的待领邀请（${rows.length} 条流水都已领过）${truncatedNote}`
             : `名下还没有邀请流水：把你的邀请码发给别人，对方兑换后就能领${truncatedNote}`,
           profile: liveSummary,
+          truncated,
+          nextCursor,
+          ...(continueHint ? { continueWithCursor: nextCursor, continueHint } : {}),
         }
       }
       const bonus = fresh.length * REFERRAL_BONUS
@@ -515,13 +608,16 @@ async function referralInfoAuthed({ code, action, ctx, session, opSignal }) {
         bonus,
         claimable: fresh.map((f) => ({ uid: f.newUserUid, name: f.newUserName ?? "", at: f.createdAt ?? 0 })),
         profile: summarizeProfile({ ...liveProfile, ...fields }),
-        note: `邀请人自领：每个有效邀请 +${REFERRAL_BONUS.toLocaleString("en-US")} tokens（原子 increment 写回自己的 bonusTokens）${truncated ? "（单次读取上限 1000 条，剩余邀请请再次 claim）" : ""}`,
+        truncated,
+        nextCursor,
+        ...(continueHint ? { continueWithCursor: nextCursor, continueHint } : {}),
+        note: `邀请人自领：每个有效邀请 +${REFERRAL_BONUS.toLocaleString("en-US")} tokens（原子 increment 写回自己的 bonusTokens）${continueHint ? `（${continueHint}）` : truncated ? "（读取达上限且无法续页：读取不完整）" : ""}`,
       }
     }, signal)
   }
 
   if (mode === "info") {
-    const { rows, fresh, queryError, truncated } = await pendingInvites({ uid, idToken, profile, fetchImpl, signal })
+    const { rows, fresh, queryError, truncated, nextCursor } = await pendingInvites({ uid, idToken, profile, fetchImpl, signal, cursor: cursorArg })
     // E2: "who invited me" — the bound code's public referralCodes/{code} doc carries the inviter's
     // display name. One extra read, only when this account is actually bound to an inviter.
     let invitedBy = null
@@ -540,11 +636,14 @@ async function referralInfoAuthed({ code, action, ctx, session, opSignal }) {
       referralCount: summary.referralCount,
       invitees: rows.length,
       pendingClaim: fresh.length,
+      truncated,
+      nextCursor,
       ...(truncated ? { invitesTruncated: true } : {}),
+      ...(nextCursor ? { continueHint: `本次读取已截断，invitees/pendingClaim 只覆盖已读部分：请带 cursor="${nextCursor}" 继续 info/claim 读取后续流水（不要不带 cursor 盲目重试）` } : {}),
       ...(invitedBy ? { invitedBy } : {}),
       ...(queryError ? { invitesQueryError: queryError } : {}),
       rule: `每个有效邀请 +${REFERRAL_BONUS.toLocaleString("en-US")} tokens（邀请人自领：action=claim）`,
-      usage: "兑换别人的邀请码：code=RUSHXXXXXX；领自己的邀请奖励：action=claim",
+      usage: "兑换别人的邀请码：code=RUSHXXXXXX；领自己的邀请奖励：action=claim；读取截断时带 cursor=<上次返回的 nextCursor> 续页",
     }
   }
 

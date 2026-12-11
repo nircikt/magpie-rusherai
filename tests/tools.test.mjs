@@ -73,6 +73,48 @@ test("ensureProfile reuses a code already owned by this uid instead of regenerat
   assert.ok(fetchImpl.patched.some((u) => u.includes("/referralCodes/")), "own code is (re)claimed, not skipped")
 })
 
+test("ensureProfile writes referralCodes/ BEFORE users/ so a failed code write cannot strand a code-less profile (R11)", async () => {
+  // audit-r11: the old order (users first) left a permanent half-state — if the second write failed,
+  // every later call saw `existing` and returned, so the account pointed at a code that never landed.
+  // Assert the order, and that a failure of the FIRST write leaves users/ untouched (clean retry).
+  const order = []
+  const fetchImpl = async (url, init = {}) => {
+    const method = init.method ?? "GET"
+    if (url.includes("/users/") && method === "GET") return new Response("{}", { status: 404 })
+    if (url.includes("/referralCodes/") && method === "GET") return new Response("{}", { status: 404 })
+    if (method === "PATCH") {
+      order.push(url.includes("/referralCodes/") ? "code" : "profile")
+      if (url.includes("/referralCodes/")) return new Response(JSON.stringify({ error: { message: "boom" } }), { status: 500 })
+      return new Response("{}", { status: 200 })
+    }
+    return new Response("{}", { status: 200 })
+  }
+  await assert.rejects(() => ensureProfile({ idToken: "t", uid: "me", email: "me@x.test", fetchImpl }))
+  assert.deepEqual(order, ["code"], "the code doc is attempted FIRST; the profile is never written when the code fails")
+})
+
+test("ensureProfile repairs a profile whose referralCode is empty instead of returning it broken (R11)", async () => {
+  // A half-written profile with no code used to be returned as-is forever: no invite could be redeemed.
+  // repairCode is opt-in (the referral tool) so quota/checkin hot paths stay single-read and read-only.
+  const fetchImpl = firestoreMock({ existingProfile: { uid: "me", email: "me@x.test", referralCode: "" }, holders: {} })
+  const out = await ensureProfile({ idToken: "t", uid: "me", email: "me@x.test", fetchImpl, repairCode: true })
+  assert.equal(out.created, false)
+  assert.equal(out.repairedCode, out.profile.referralCode)
+  assert.match(out.profile.referralCode, /^RUSH[A-Z0-9]{6}$/, "a real code is minted")
+  assert.ok(fetchImpl.patched.some((u) => u.includes(`/referralCodes/${out.profile.referralCode}`)), "code doc created")
+  assert.ok(fetchImpl.patched.some((u) => u.includes("/users/me")), "profile patched with the new code")
+})
+
+test("ensureProfile's hot path (no repairCode) never mints a code or throws on a code-less profile (R11)", async () => {
+  // Guard for scripts/check.mjs's R6-1 quota-window probe: usage/checkin must not do extra reads here,
+  // or a code-less profile blanks the whole quota card via the usage catch.
+  const fetchImpl = firestoreMock({ existingProfile: { uid: "me", email: "me@x.test", referralCode: "" }, holders: {} })
+  const out = await ensureProfile({ idToken: "t", uid: "me", email: "me@x.test", fetchImpl })
+  assert.equal(out.created, false)
+  assert.equal(out.profile.referralCode, "")
+  assert.equal(fetchImpl.patched.length, 0, "no write on the hot path")
+})
+
 // ---- R8 audit fixes --------------------------------------------------------------------------
 
 // Protocol-faithful mock: the real Firestore API rejects ANY unknown field in the RunQueryRequest
@@ -92,7 +134,10 @@ const rejectUnknownFields = (body) => {
 }
 
 // Reads the cursor from the protocol-correct spelling: startAt { values:[{referenceValue}], before:false }.
-const readCursor = (body) => body.structuredQuery.startAt?.values?.[0]?.referenceValue
+const readCursor = (body) => {
+  if (body.structuredQuery.startAt) assert.equal(body.structuredQuery.startAt.before, false, "continuation must exclude the cursor document")
+  return body.structuredQuery.startAt?.values?.[0]?.referenceValue
+}
 
 test("runQueryAll pages past the first 100 rows via a startAt document cursor (R8-3/R9-2/R10-1)", async () => {
   // Real firestore v1 protocol: the request has NO pageToken field and NO `startAfter` field —

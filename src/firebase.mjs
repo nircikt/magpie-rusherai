@@ -342,34 +342,35 @@ export async function runQuery({ collection, field, op = "EQUAL", value, limit =
   return rows.filter((l) => l && l.document).map((l) => fromFirestore(l.document))
 }
 
-// R8-3 / R9-2 / R10-1 / R10-3 (O11 / Q6): page through the whole ledger with a startAt document cursor
-// (Cursor { values: [{referenceValue}], before: false } — the protocol-correct spelling; `startAfter`
-// does not exist in firestore v1 and made every full-page continuation fail with a 400). A single
-// limit:100 read permanently saturated after 100 invites: `fresh` went empty forever and the claim
-// reported "every row already claimed" while invite #101+ was silently never credited. Bounded by
-// maxPages/maxRows so a pathological backend can never spin; de-dup by document name is a final
-// guard against a ledger that shifts under the reader. Returns {rows, truncated} so callers can
-// disclose a capped read instead of silently reporting it as complete (R10-3).
-export async function runQueryAll({ collection, field, op = "EQUAL", value, pageSize = 100, maxRows = 1000, idToken, fetchImpl = fetch, signal }) {
+// Bounded scan with explicit continuation. A full final page means completeness is unknown;
+// only a short page proves the end. The resume point is the last actually returned document.
+export async function runQueryAll({ collection, field, op = "EQUAL", value, pageSize = 100, maxRows = 1000, cursorAfter = null, idToken, fetchImpl = fetch, signal }) {
+  if (!Number.isInteger(pageSize) || pageSize < 1 || !Number.isInteger(maxRows) || maxRows < 1) {
+    throw new RangeError("pageSize and maxRows must be positive integers")
+  }
   const seen = new Map()
-  let cursorAfter = null
-  let truncated = false
+  let cursor = cursorAfter
+  let lastReturned = null
   for (let page = 0; page < 12; page++) {
-    const batch = await runQuery({ collection, field, op, value, limit: pageSize, cursorAfter, idToken, fetchImpl, signal })
+    const limit = Math.min(pageSize, maxRows - seen.size)
+    const batch = await runQuery({ collection, field, op, value, limit, cursorAfter: cursor, idToken, fetchImpl, signal })
     for (const doc of batch) {
       const key = doc?._name ?? doc?.id ?? doc?.uid ?? doc?.newUserUid ?? JSON.stringify(doc)
-      if (!seen.has(key)) seen.set(key, doc)
+      if (!seen.has(key)) {
+        seen.set(key, doc)
+        lastReturned = doc?._name ?? null
+        if (seen.size >= maxRows) break
+      }
     }
-    // R10-3: stop once we have maxRows rows — but flag that the ledger may continue beyond the cap.
-    const morePagesPossible = batch.length >= pageSize && seen.size >= maxRows
-    if (morePagesPossible) { truncated = true; break }
-    if (batch.length < pageSize) break
-    cursorAfter = batch[batch.length - 1]?._name ?? null
-    if (!cursorAfter) break
+    const capped = seen.size >= maxRows && batch.length >= limit
+    if (capped) return { rows: [...seen.values()], truncated: true, nextCursor: lastReturned }
+    if (batch.length < limit) return { rows: [...seen.values()], truncated: false, nextCursor: null }
+    const tail = batch[batch.length - 1]?._name ?? null
+    if (!tail || tail === cursor) return { rows: [...seen.values()], truncated: true, nextCursor: lastReturned }
+    cursor = tail
   }
-  return { rows: [...seen.values()], truncated }
+  return { rows: [...seen.values()], truncated: true, nextCursor: lastReturned }
 }
-
 // Referral codes are `RUSH` + 6 chars of the site's own alphabet (bundle `mw()`).
 const CODE_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
 export function makeReferralCode(randomBytes = null) {

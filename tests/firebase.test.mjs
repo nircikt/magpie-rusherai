@@ -562,6 +562,69 @@ test("pingModel does not trust a non-JSON 200 body blindly — R10-2 closes the 
   assert.equal((await pingModel("sol", { fetchImpl: plainOk, timeoutMs: 1000 })).ok, true, "a plain-text answer counts as content")
 })
 
+test("pingModel rejects SSE terminators and whitespace-only data without treating framing as text (R11)", async () => {
+  for (const body of ["data:[DONE]\n\n", "data: [DONE]\r\n\r\n", "data:   \r\n\r\n", ": keepalive\r\n\r\n", "data:\r\n\r\ndata:[DONE]"]) {
+    for (const contentType of ["text/event-stream", "text/plain", ""]) {
+      const fetchImpl = async () => {
+        const res = new Response(body, { status: 200, headers: { "content-type": contentType } })
+        if (!contentType) res.headers.delete("content-type")
+        return res
+      }
+      const r = await pingModel("sol", { fetchImpl, timeoutMs: 1000 })
+      assert.equal(r.ok, false, `framing is not content: ${JSON.stringify(body)} (${contentType})`)
+    }
+  }
+})
+
+test("pingModel rejects HTML disguised as plain text or missing content-type (R11)", async () => {
+  for (const body of ["<html>Just a moment...</html>", "  <!DOCTYPE html><html><body>challenge</body></html>", "<div>upstream error page</div>"]) {
+    for (const contentType of ["text/plain", ""]) {
+      const fetchImpl = async () => {
+        const res = new Response(body, { status: 200, headers: { "content-type": contentType } })
+        if (!contentType) res.headers.delete("content-type")
+        return res
+      }
+      const r = await pingModel("sol", { fetchImpl, timeoutMs: 1000 })
+      assert.equal(r.ok, false, `HTML is not a model answer (${contentType})`)
+    }
+  }
+})
+
+test("pingModel preserves SSE error text, including object messages, rather than reporting empty (R11)", async () => {
+  for (const error of ["unavailable for free", { message: "quota exceeded", code: "quota" }]) {
+    const fetchImpl = async () => new Response(`data: {"choices":[{"delta":{"content":"pong"}}]}\r\n\r\ndata: ${JSON.stringify({ error })}\r\n\r\ndata: [DONE]\r\n\r\n`, { status: 200, headers: { "content-type": "text/event-stream" } })
+    const r = await pingModel("sol", { fetchImpl, timeoutMs: 1000 })
+    assert.equal(r.ok, false, "an error after content still fails the probe")
+    assert.equal(r.error, typeof error === "string" ? error : error.message)
+  }
+  // a bare error OBJECT with no message is quoted as JSON, never flattened into "响应为空"
+  const fetchImpl = async () => new Response('data: {"error":{"code":"blocked","reason":"policy"}}\r\n\r\ndata: [DONE]\r\n\r\n', { status: 200, headers: { "content-type": "text/event-stream" } })
+  const r = await pingModel("sol", { fetchImpl, timeoutMs: 1000 })
+  assert.equal(r.ok, false)
+  assert.match(r.error, /blocked/)
+})
+
+test("pingModel keeps plain pong and CRLF SSE choices, ignoring empty data and stopping at DONE (R11)", async () => {
+  for (const contentType of ["text/plain", ""]) {
+    const fetchImpl = async () => new Response("pong", { status: 200, headers: { "content-type": contentType } })
+    assert.equal((await pingModel("sol", { fetchImpl, timeoutMs: 1000 })).ok, true)
+  }
+  for (const body of [
+    'data:   \r\n\r\ndata: {"choices":[{"delta":{"content":"pong"}}]}\r\n\r\ndata: [DONE]\r\n\r\n',
+    'data: {"choices":[{"message":{"content":"pong"}}]}\r\n\r\ndata:[DONE]\r\n\r\ndata:{"error":"after terminator"}\r\n',
+    'data: {"choices":[{"delta":{"content":"pong"}}]}',
+  ]) {
+    const fetchImpl = async () => {
+      const enc = new TextEncoder()
+      return new Response(new ReadableStream({ start(controller) {
+        for (const char of body) controller.enqueue(enc.encode(char))
+        controller.close()
+      } }), { status: 200, headers: { "content-type": "text/event-stream" } })
+    }
+    assert.equal((await pingModel("sol", { fetchImpl, timeoutMs: 1000 })).ok, true, `valid SSE: ${JSON.stringify(body)}`)
+  }
+})
+
 test("statusInfo honours the host account, not the stored last-login; anonymous host shows none (R6-P3)", async () => {
   const dir = accountDir() // store: t@example.com / REFRESH-TOKEN-VALUE
   const fetchImpl = fakeFirestore({ profile: baseProfile() })
