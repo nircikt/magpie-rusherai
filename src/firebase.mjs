@@ -41,10 +41,10 @@ function firebaseError(status, payload) {
 
 // ---- auth ---------------------------------------------------------------------------------
 
-export async function signInWithPassword({ email, password, fetchImpl = fetch }) {
+export async function signInWithPassword({ email, password, fetchImpl = fetch, signal }) {
   const res = await fetchImpl(`${IDENTITY}/accounts:signInWithPassword?key=${encodeURIComponent(API_KEY)}`, {
     method: "POST", headers: { "content-type": "application/json" },
-    body: JSON.stringify({ email, password, returnSecureToken: true }),
+    body: JSON.stringify({ email, password, returnSecureToken: true }), signal,
   })
   const payload = await readJson(res)
   if (!res.ok) throw firebaseError(res.status, payload)
@@ -53,21 +53,22 @@ export async function signInWithPassword({ email, password, fetchImpl = fetch })
 
 // Fresh account. The site never calls this (it uses the SDK's createUserWithEmailAndPassword),
 // the plugin exposes it so an account can be created without a browser.
-export async function signUpWithPassword({ email, password, fetchImpl = fetch }) {
+export async function signUpWithPassword({ email, password, fetchImpl = fetch, signal }) {
   const res = await fetchImpl(`${IDENTITY}/accounts:signUp?key=${encodeURIComponent(API_KEY)}`, {
     method: "POST", headers: { "content-type": "application/json" },
-    body: JSON.stringify({ email, password, returnSecureToken: true }),
+    body: JSON.stringify({ email, password, returnSecureToken: true }), signal,
   })
   const payload = await readJson(res)
   if (!res.ok) throw firebaseError(res.status, payload)
   return normalizeAuth(payload)
 }
 
-export async function refreshSession({ refreshToken, fetchImpl = fetch }) {
+export async function refreshSession({ refreshToken, fetchImpl = fetch, signal }) {
   const res = await fetchImpl(`${SECURE_TOKEN}?key=${encodeURIComponent(API_KEY)}`, {
     method: "POST",
     headers: { "content-type": "application/x-www-form-urlencoded" },
     body: `grant_type=refresh_token&refresh_token=${encodeURIComponent(refreshToken)}`,
+    signal,
   })
   const payload = await readJson(res)
   if (!res.ok) throw firebaseError(res.status, payload)
@@ -77,6 +78,19 @@ export async function refreshSession({ refreshToken, fetchImpl = fetch }) {
     uid: payload.user_id,
     expiresIn: Number(payload.expires_in) || 3600,
   }
+}
+
+// accounts:lookup fills in the email for a bare refresh-token login (securetoken only returns
+// the uid), so the account card shows an address instead of an opaque uid.
+export async function lookupAccount({ idToken, fetchImpl = fetch, signal }) {
+  const res = await fetchImpl(`${IDENTITY}/accounts:lookup?key=${encodeURIComponent(API_KEY)}`, {
+    method: "POST", headers: { "content-type": "application/json" },
+    body: JSON.stringify({ idToken }), signal,
+  })
+  const payload = await readJson(res)
+  if (!res.ok) throw firebaseError(res.status, payload)
+  const u = payload?.users?.[0] ?? {}
+  return { email: u.email ?? "", displayName: u.displayName ?? "", uid: u.localId ?? "" }
 }
 
 function normalizeAuth(p) {
@@ -114,9 +128,9 @@ export function authRefresh(auth) {
 
 const docPath = (path) => path.replace(/^\/+/, "")
 
-export async function getDoc({ path, idToken, fetchImpl = fetch }) {
+export async function getDoc({ path, idToken, fetchImpl = fetch, signal }) {
   const res = await fetchImpl(`${FIRESTORE}/${docPath(path)}`, {
-    headers: { authorization: `Bearer ${idToken}` },
+    headers: { authorization: `Bearer ${idToken}` }, signal,
   })
   const payload = await readJson(res)
   if (res.status === 404) return null
@@ -124,12 +138,12 @@ export async function getDoc({ path, idToken, fetchImpl = fetch }) {
   return fromFirestore(payload)
 }
 
-export async function patchDoc({ path, fields, idToken, fetchImpl = fetch }) {
+export async function patchDoc({ path, fields, idToken, fetchImpl = fetch, signal }) {
   const mask = Object.keys(fields).map((k) => `updateMask.fieldPaths=${encodeURIComponent(k)}`).join("&")
   const res = await fetchImpl(`${FIRESTORE}/${docPath(path)}?${mask}`, {
     method: "PATCH",
     headers: { authorization: `Bearer ${idToken}`, "content-type": "application/json" },
-    body: JSON.stringify({ fields: toFirestore(fields) }),
+    body: JSON.stringify({ fields: toFirestore(fields) }), signal,
   })
   const payload = await readJson(res)
   if (!res.ok) throw firebaseError(res.status, payload)
@@ -138,34 +152,32 @@ export async function patchDoc({ path, fields, idToken, fetchImpl = fetch }) {
 
 // Atomic commit (transaction). `writes` is a list of:
 //   { update: path, fields: {...}, transform: [{field, increment}] }
-// Field transforms are the REST equivalent of FieldValue.increment().
-export async function commit({ writes, idToken, fetchImpl = fetch }) {
-  const body = {
-    writes: writes.map((w) => {
-      const write = { update: { name: `${DOC_ROOT}/${docPath(w.update)}`, fields: toFirestore(w.fields ?? {}) } }
-      const mask = Object.keys(w.fields ?? {})
-      if (mask.length) write.updateMask = { fieldPaths: mask }
-      const transforms = (w.transform ?? []).map((t) => ({
-        fieldPath: t.field,
-        increment: { integerValue: String(Math.trunc(t.increment)) },
-      }))
-      // A write cannot both update and transform the same document in one op in this API
-      // shape, so increments travel as their own write.
-      if (transforms.length) return { transform: { document: `${DOC_ROOT}/${docPath(w.update)}`, fieldTransforms: transforms } }
-      return write
-    }),
+// Field transforms are the REST equivalent of FieldValue.increment(). A single input write may
+// carry both plain fields and increments; the API cannot update+transform one document in one
+// op, so each expands into an update write and a separate transform write (neither is dropped).
+export async function commit({ writes, idToken, fetchImpl = fetch, signal }) {
+  const ops = []
+  for (const w of writes) {
+    const name = `${DOC_ROOT}/${docPath(w.update)}`
+    const mask = Object.keys(w.fields ?? {})
+    if (mask.length) ops.push({ update: { name, fields: toFirestore(w.fields ?? {}) }, updateMask: { fieldPaths: mask } })
+    const transforms = (w.transform ?? []).map((t) => ({
+      fieldPath: t.field,
+      increment: { integerValue: String(Math.trunc(t.increment)) },
+    }))
+    if (transforms.length) ops.push({ transform: { document: name, fieldTransforms: transforms } })
   }
   const res = await fetchImpl(`${FIRESTORE}:commit`, {
     method: "POST",
     headers: { authorization: `Bearer ${idToken}`, "content-type": "application/json" },
-    body: JSON.stringify(body),
+    body: JSON.stringify({ writes: ops }), signal,
   })
   const payload = await readJson(res)
   if (!res.ok) throw firebaseError(res.status, payload)
   return payload
 }
 
-export async function runQuery({ collection, field, op = "EQUAL", value, limit = 50, idToken, fetchImpl = fetch }) {
+export async function runQuery({ collection, field, op = "EQUAL", value, limit = 50, idToken, fetchImpl = fetch, signal }) {
   const res = await fetchImpl(`${FIRESTORE}:runQuery`, {
     method: "POST",
     headers: { authorization: `Bearer ${idToken}`, "content-type": "application/json" },
@@ -175,7 +187,7 @@ export async function runQuery({ collection, field, op = "EQUAL", value, limit =
         where: { fieldFilter: { field: { fieldPath: field }, op, value: toFirestore({ v: value }).v } },
         limit,
       },
-    }),
+    }), signal,
   })
   const text = await res.text().catch(() => "")
   let lines

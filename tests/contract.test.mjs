@@ -14,7 +14,7 @@ test("plugin exposes the full surface from a single factory", async () => {
   assert.equal(typeof plugin.auth.checkin, "function")
   assert.equal(plugin.auth.provider, "rusherai")
   assert.equal(plugin.provider.id, "rusherai")
-  for (const name of ["rusherai_status", "rusherai_models", "rusherai_checkin", "rusherai_balance", "rusherai_referral"]) {
+  for (const name of ["status", "models", "checkin", "balance", "referral"]) {
     assert.ok(plugin.tool[name], `${name} missing`)
     assert.equal(plugin.tool[name].args.type, "object")
     assert.equal(plugin.tool[name].args.additionalProperties, false)

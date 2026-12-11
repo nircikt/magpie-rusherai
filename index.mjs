@@ -18,8 +18,8 @@
 import { createRequire } from "node:module"
 import { BASE, CHAT_ENDPOINT, DEFAULT_MODEL, ICON, MODEL_IDS, PROVIDER, PROVIDER_NAME, SITE_ORIGIN, WORKER_ORIGIN, modelsForConfig, modelsForProvider } from "./src/provider.mjs"
 import { createRelay, USER_AGENT } from "./src/relay.mjs"
-import { WEEKLY_TOKENS, WEEK_MS, authRefresh, getDoc, signInWithPassword, summarizeProfile, refreshSession } from "./src/firebase.mjs"
-import { balanceInfo, checkinInfo, modelsInfo, referralInfo, saveAccount, statusInfo } from "./src/tools.mjs"
+import { WEEKLY_TOKENS, WEEK_MS, authRefresh, getDoc, signInWithPassword, signUpWithPassword, lookupAccount, summarizeProfile, refreshSession } from "./src/firebase.mjs"
+import { balanceInfo, checkinInfo, ensureProfile, modelsInfo, referralInfo, saveAccount, statusInfo } from "./src/tools.mjs"
 
 const VERSION = createRequire(import.meta.url)("./package.json").version
 const USAGE_TIMEOUT_MS = 12_000
@@ -34,19 +34,24 @@ export const RusherAIPlugin = async (ctx = {}, options = {}) => {
     // the only practical way to get an answer; 1 disables the race, 4 is the cap.
     race: Number(options?.race) || undefined,
     rounds: Number(options?.rounds) || undefined,
+    // Grace after the first refusal for a sibling 200 to land (ms). 0 disables early exit.
+    grace: Number.isFinite(Number(options?.grace)) && Number(options?.grace) >= 0 ? Number(options.grace) : undefined,
     // Hard per-turn budget; must answer before the host probe gives up (60 s), otherwise the
-    // host can only say "no answer" instead of the pool's real verdict.
-    deadline: Number(options?.deadline) || undefined,
+    // host can only say "no answer" instead of the pool's real verdict. Guard against ≤0 / NaN.
+    deadline: Number.isFinite(Number(options?.deadline)) && Number(options.deadline) > 0 ? Number(options.deadline) : undefined,
   }
   const relay = createRelay({ fetchImpl, options: relayOptions })
   const toolCtx = (extra = {}) => ({ fetchImpl, directory: ctx?.directory ?? "", ...extra })
+  // usage() cache keyed by credential identity (contract §4): success 60 s, failure 5 s.
+  const usageCache = new Map()
 
-  const loginWithPassword = async ({ email, password }) => {
+  const loginWithPassword = async ({ email, password, signUp = false }) => {
     const mail = String(email ?? "").trim()
     const pw = String(password ?? "")
     if (!mail.includes("@")) throw new Error("邮箱格式不对")
     if (pw.length < 6) throw new Error("密码至少 6 位")
-    const session = await signInWithPassword({ email: mail, password: pw, fetchImpl })
+    const authFn = signUp ? signUpWithPassword : signInWithPassword
+    const session = await authFn({ email: mail, password: pw, fetchImpl })
     saveAccount({ email: mail, uid: session.uid, refresh: session.refreshToken, savedAt: new Date().toISOString() })
     // materialise the Firestore profile exactly like the site does on first load
     let profile = null
@@ -146,6 +151,32 @@ export const RusherAIPlugin = async (ctx = {}, options = {}) => {
         },
         {
           type: "oauth",
+          label: "注册新账号（邮箱 + 密码，站点开放注册）",
+          get prompts() {
+            return [
+              {
+                type: "text", key: "email", message: "要注册的邮箱", placeholder: "you@example.com",
+                validate: (v) => (String(v ?? "").includes("@") ? undefined : "邮箱格式不对"),
+              },
+              {
+                type: "password", key: "password", message: "设置密码（至少 6 位）", placeholder: "••••••••",
+                validate: (v) => (String(v ?? "").length >= 6 ? undefined : "至少 6 位"),
+              },
+            ]
+          },
+          async authorize(inputs) {
+            const email = String(inputs?.email ?? "").trim()
+            const password = String(inputs?.password ?? "")
+            if (!email || !password) throw new Error("邮箱或密码为空")
+            return {
+              url: "", opened: true, method: "auto",
+              instructions: "正在 Firebase（aichat-1a829）注册账号并初始化 Firestore 档案（站点无需邮箱验证）…",
+              callback: async () => loginWithPassword({ email, password, signUp: true }),
+            }
+          },
+        },
+        {
+          type: "oauth",
           label: "粘贴 refresh token（已登录过的话最快）",
           get prompts() {
             return [
@@ -161,19 +192,24 @@ export const RusherAIPlugin = async (ctx = {}, options = {}) => {
             if (!refresh) throw new Error("token 为空")
             return {
               url: "", opened: true, method: "auto",
-              instructions: "正在用这个 refresh token 换 ID token 并读取 Firestore 档案…",
+              instructions: "正在用这个 refresh token 换 ID token、补全邮箱并初始化 Firestore 档案…",
               callback: async () => {
                 const fresh = await refreshSession({ refreshToken: refresh, fetchImpl })
-                saveAccount({ email: fresh.email ?? "", uid: fresh.uid, refresh: fresh.refreshToken, savedAt: new Date().toISOString() })
+                // securetoken only returns the uid; accounts:lookup fills the email for the card.
+                let mail = fresh.email ?? ""
+                try { mail = (await lookupAccount({ idToken: fresh.idToken, fetchImpl })).email || mail } catch { /* uid fallback */ }
+                saveAccount({ email: mail, uid: fresh.uid, refresh: fresh.refreshToken, savedAt: new Date().toISOString() })
+                let profile = null
+                try { profile = await ensureProfile({ idToken: fresh.idToken, uid: fresh.uid, email: mail, fetchImpl }) } catch { profile = null }
                 return {
                   type: "success",
-                  access: fresh.email || fresh.uid,
+                  access: mail || fresh.uid,
                   key: fresh.refreshToken,
                   refresh: "",
                   expires: 0,
-                  accountId: fresh.email || fresh.uid,
+                  accountId: mail || fresh.uid,
                   uid: fresh.uid,
-                  metadata: { email: fresh.email ?? "", uid: fresh.uid, site: SITE_ORIGIN, version: VERSION },
+                  metadata: { email: mail, uid: fresh.uid, site: SITE_ORIGIN, profile: profile?.profile ?? undefined, version: VERSION },
                 }
               },
             }
@@ -205,23 +241,36 @@ export const RusherAIPlugin = async (ctx = {}, options = {}) => {
         }
       },
 
-      async usage(getAuth) {
+      async usage(getAuth, _provider, opts = {}) {
         let auth = null
-        try { auth = await getAuth() } catch { return { error: "读取登录态失败", windows: [] } }
+        try { auth = await getAuth() } catch { return { error: "读取登录态失败", windows: [], signIn: "kept" } }
         const refresh = authRefresh(auth)
         if (!refresh || refresh === "anonymous") {
           return { plan: "RusherAI 匿名（无额度卡片）", windows: [] }
         }
+        // Cache by credential identity: success 60 s, failure 5 s (contract §4/P4.3) so routing
+        // does not hammer Firebase with refresh+getDoc on every model probe.
+        const now = Date.now()
+        const cached = usageCache.get(refresh)
+        if (cached && now < cached.until) return cached.value
+        const signal = opts?.signal
         let timer
         try {
           const session = await Promise.race([
-            refreshSession({ refreshToken: refresh, fetchImpl }),
+            refreshSession({ refreshToken: refresh, fetchImpl, signal }),
             new Promise((_, reject) => { timer = setTimeout(() => reject(new Error("usage timeout")), USAGE_TIMEOUT_MS) }),
           ])
-          const raw = await getDoc({ path: `users/${session.uid}`, idToken: session.idToken, fetchImpl })
-          return { plan: "RusherAI Free · 50M tokens / 7 天", windows: windowsFrom(raw) }
+          // Materialise the profile exactly like the site's first load, so a fresh/pasted-token
+          // account gets a real window instead of an empty card (G6).
+          await ensureProfile({ idToken: session.idToken, uid: session.uid, email: session.email ?? "", fetchImpl, signal }).catch(() => {})
+          const raw = await getDoc({ path: `users/${session.uid}`, idToken: session.idToken, fetchImpl, signal })
+          const value = { plan: "RusherAI Free · 50M tokens / 7 天", windows: windowsFrom(raw) }
+          usageCache.set(refresh, { until: now + 60_000, value })
+          return value
         } catch (error) {
-          return { error: String(error?.message ?? error), windows: [] }
+          const value = { error: String(error?.message ?? error), windows: [], signIn: "kept" }
+          usageCache.set(refresh, { until: now + 5_000, value })
+          return value
         } finally {
           clearTimeout(timer)
         }
@@ -254,54 +303,54 @@ export const RusherAIPlugin = async (ctx = {}, options = {}) => {
     },
 
     tool: {
-      rusherai_status: {
-        description: "RusherAI 体检（快速）：worker 健康、当前登录状态、模型清单。默认不探聊天端点（免费池连拒绝都要 45 秒）；要看可用性用 rusherai_models。",
+      status: {
+        description: "RusherAI 体检（快速）：worker 健康、当前登录状态、模型清单。默认不探聊天端点（免费池连拒绝都要 45 秒）；要看可用性用 models。",
         args: {
           type: "object",
           properties: { probe: { type: "boolean", description: "true 时额外探一次 gpt-6-astra（约 45 秒）" } },
           additionalProperties: false,
         },
         async execute(args = {}, ctx = {}) {
-          return JSON.stringify(await statusInfo({ ...toolCtx(), signal: ctx.abort, probe: args.probe === true }))
+          return await statusInfo({ ...toolCtx(), signal: ctx.abort, probe: args.probe === true })
         },
       },
-      rusherai_models: {
-        description: "实测某个 RusherAI 模型此刻能不能通（发一句 ping，返回状态码/耗时/上游错误原文）。默认只测 gpt-6-astra；上游免费池连拒绝都要 45 秒，一次只测一个，别塞多个否则会撞上工具时限。",
+      models: {
+        description: "实测某个 RusherAI 模型此刻能不能通（发一句 ping，返回状态码/耗时/上游错误原文）。上游免费池连拒绝都要 45 秒，一次只测一个（工具时限 55 秒），多余的 id 会在 remaining 里列出，下次再测。",
         args: {
           type: "object",
-          properties: { models: { type: "array", items: { type: "string" }, description: "要测的模型 id 子集，默认全部九个" } },
+          properties: { models: { type: "array", items: { type: "string" }, maxItems: 1, description: "要测的模型 id（一次一个），默认 gpt-6-astra" } },
           additionalProperties: false,
         },
         async execute(args = {}, ctx = {}) {
-          return JSON.stringify(await modelsInfo({ models: args.models, ...toolCtx(), signal: ctx.abort }))
+          return await modelsInfo({ models: args.models, ...toolCtx(), signal: ctx.abort })
         },
       },
-      rusherai_checkin: {
+      checkin: {
         description: "RusherAI 每周额度签到：读 Firestore users/{uid}，窗口满 7 天就把 used 归零（站点同款逻辑），返回刷新前后的可用额度与下次刷新时间。需要先登录账号。",
         args: { type: "object", properties: {}, additionalProperties: false },
         async execute(_args, ctx = {}) {
-          return JSON.stringify(await checkinInfo({ ...toolCtx(), signal: ctx.abort }))
+          return await checkinInfo({ ...toolCtx(), signal: ctx.abort })
         },
       },
-      rusherai_balance: {
+      balance: {
         description: "RusherAI 余额：周额度已用/剩余、奖励 tokens、邀请次数与最近被邀请人、邀请码与分享链接。",
         args: { type: "object", properties: {}, additionalProperties: false },
         async execute(_args, ctx = {}) {
-          return JSON.stringify(await balanceInfo({ ...toolCtx(), signal: ctx.abort }))
+          return await balanceInfo({ ...toolCtx(), signal: ctx.abort })
         },
       },
-      rusherai_referral: {
+      referral: {
         description: "RusherAI 邀请活动：不带参数返回自己的邀请码/分享链接/待领奖励；action=claim 领取自己名下每个有效邀请的 5,000,000 tokens；code=RUSHXXXXXX 把当前账号绑定到该邀请码（奖励由邀请人自领）。",
         args: {
           type: "object",
           properties: {
             action: { type: "string", enum: ["info", "claim", "redeem"], description: "info 查状态 / claim 领自己名下的邀请奖励 / redeem 兑换别人的码" },
-            code: { type: "string", description: "要兑换的邀请码，形如 RUSHXXXXXX" },
+            code: { type: "string", pattern: "^RUSH[A-Z0-9]{6}$", description: "要兑换的邀请码，形如 RUSHXXXXXX" },
           },
           additionalProperties: false,
         },
         async execute(args = {}, ctx = {}) {
-          return JSON.stringify(await referralInfo({ code: args.code ?? "", action: args.action ?? "", ...toolCtx(), signal: ctx.abort }))
+          return await referralInfo({ code: args.code ?? "", action: args.action ?? "", ...toolCtx(), signal: ctx.abort })
         },
       },
     },

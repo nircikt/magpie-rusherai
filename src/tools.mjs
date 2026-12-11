@@ -23,7 +23,8 @@ export const STORE_FILE = path.join(STORE_DIR, "rusherai-account.json")
 export function saveAccount(record) {
   try {
     mkdirSync(STORE_DIR, { recursive: true })
-    writeFileSync(STORE_FILE, JSON.stringify(record, null, 2), "utf8")
+    // The file holds a Firebase refresh token — owner-only (0600), not world-readable.
+    writeFileSync(STORE_FILE, JSON.stringify(record, null, 2), { encoding: "utf8", mode: 0o600 })
   } catch { /* tools simply fall back to plugin-auth.json */ }
 }
 
@@ -65,7 +66,7 @@ function requireAccount(ctx) {
 
 async function sessionOf(ctx) {
   const account = requireAccount(ctx)
-  const fresh = await refreshSession({ refreshToken: authRefresh(account), fetchImpl: ctx?.fetchImpl ?? fetch })
+  const fresh = await refreshSession({ refreshToken: authRefresh(account), fetchImpl: ctx?.fetchImpl ?? fetch, signal: ctx?.signal })
   if (fresh.refreshToken && fresh.refreshToken !== authRefresh(account)) {
     saveAccount({ ...account, refresh: fresh.refreshToken, idToken: undefined, uid: fresh.uid || account.uid })
   }
@@ -145,9 +146,10 @@ export async function statusInfo(ctx = {}) {
 
 export async function modelsInfo({ models, ...ctx } = {}) {
   const fetchImpl = ctx.fetchImpl ?? fetch
-  // A refusal alone costs ~45 s upstream, so a call tests two models by default; ask for a
-  // specific subset to cover the rest without hitting the host's tool deadline.
-  const list = Array.isArray(models) && models.length ? models.filter(isKnownModel) : MODEL_IDS.slice(0, 1)
+  // A refusal alone costs ~45 s upstream and the host tool deadline is 55 s, so a single call
+  // can only ever measure one model. Extra ids are reported in `remaining` for the next call.
+  const known = Array.isArray(models) ? models.filter(isKnownModel) : []
+  const list = (known.length ? known : MODEL_IDS).slice(0, 1)
   const out = await mapLimit(list, 1, (m) => pingModel(m, { fetchImpl, signal: ctx.signal, timeoutMs: 50_000 }))
   return {
     checkedAt: new Date().toISOString(),
@@ -155,18 +157,19 @@ export async function modelsInfo({ models, ...ctx } = {}) {
     ok: out.filter((r) => r.ok).length,
     results: out,
     remaining: MODEL_IDS.filter((m) => !list.includes(m)),
+    note: out.length < (known.length || MODEL_IDS.length) ? "工具时限只够测 1 个模型，其余在 remaining 里，下次再测" : undefined,
   }
 }
 
 // ---- allowance / check-in -----------------------------------------------------------------
 
-async function ensureProfile({ idToken, uid, email, displayName, fetchImpl = fetch }) {
-  const existing = await getDoc({ path: `users/${uid}`, idToken, fetchImpl })
+export async function ensureProfile({ idToken, uid, email, displayName, fetchImpl = fetch, signal }) {
+  const existing = await getDoc({ path: `users/${uid}`, idToken, fetchImpl, signal })
   if (existing) return { profile: existing, created: false }
   const code = makeReferralCode()
   const profile = initialProfile({ uid, email, displayName, referralCode: code })
-  await patchDoc({ path: `users/${uid}`, fields: profile, idToken, fetchImpl })
-  await patchDoc({ path: `referralCodes/${code}`, fields: { uid, displayName: profile.displayName, photoURL: "", createdAt: profile.createdAt }, idToken, fetchImpl })
+  await patchDoc({ path: `users/${uid}`, fields: profile, idToken, fetchImpl, signal })
+  await patchDoc({ path: `referralCodes/${code}`, fields: { uid, displayName: profile.displayName, photoURL: "", createdAt: profile.createdAt }, idToken, fetchImpl, signal })
   return { profile, created: true }
 }
 
@@ -175,13 +178,14 @@ async function ensureProfile({ idToken, uid, email, displayName, fetchImpl = fet
 // what changed — no invented "+N tokens claimed today".
 export async function checkinInfo(ctx = {}) {
   const fetchImpl = ctx.fetchImpl ?? fetch
+  const signal = ctx.signal
   const { idToken, uid, email } = await sessionOf(ctx)
-  const { profile, created } = await ensureProfile({ idToken, uid, email, fetchImpl })
+  const { profile, created } = await ensureProfile({ idToken, uid, email, fetchImpl, signal })
   const now = Date.now()
   const summaryBefore = summarizeProfile(profile)
   if (summaryBefore.windowExpired) {
     const fields = { used: 0, weeklyTokens: WEEKLY_TOKENS, periodStart: now, updatedAt: now }
-    await patchDoc({ path: `users/${uid}`, fields, idToken, fetchImpl })
+    await patchDoc({ path: `users/${uid}`, fields, idToken, fetchImpl, signal })
     const after = summarizeProfile({ ...profile, ...fields })
     return {
       outcome: "claimed",
@@ -202,12 +206,13 @@ export async function checkinInfo(ctx = {}) {
 
 export async function balanceInfo(ctx = {}) {
   const fetchImpl = ctx.fetchImpl ?? fetch
+  const signal = ctx.signal
   const { idToken, uid, email } = await sessionOf(ctx)
-  const { profile, created } = await ensureProfile({ idToken, uid, email, fetchImpl })
+  const { profile, created } = await ensureProfile({ idToken, uid, email, fetchImpl, signal })
   const summary = summarizeProfile(profile)
   let referrals = []
   try {
-    referrals = await runQuery({ collection: "referrals", field: "referrerUid", value: uid, idToken, limit: 20, fetchImpl })
+    referrals = await runQuery({ collection: "referrals", field: "referrerUid", value: uid, idToken, limit: 20, fetchImpl, signal })
   } catch { referrals = [] }
   return {
     profile: summary,
@@ -227,10 +232,10 @@ export async function balanceInfo(ctx = {}) {
 // invitee cannot credit the inviter. `referrals/{id}` is create-only and its id must equal
 // the caller's uid. What stays possible, and what the site intends, is: the inviter claims
 // one bonus per recorded invitee from their own document. `claim` does exactly that.
-async function pendingInvites({ uid, idToken, profile, fetchImpl }) {
+async function pendingInvites({ uid, idToken, profile, fetchImpl, signal }) {
   let rows = []
   try {
-    rows = await runQuery({ collection: "referrals", field: "referrerUid", value: uid, idToken, limit: 100, fetchImpl })
+    rows = await runQuery({ collection: "referrals", field: "referrerUid", value: uid, idToken, limit: 100, fetchImpl, signal })
   } catch { rows = [] }
   const claimed = new Set(Array.isArray(profile?.claimedRefs) ? profile.claimedRefs : [])
   const fresh = rows.filter((r) => r.newUserUid && !claimed.has(r.newUserUid))
@@ -239,14 +244,15 @@ async function pendingInvites({ uid, idToken, profile, fetchImpl }) {
 
 export async function referralInfo({ code = "", action = "", ...ctx } = {}) {
   const fetchImpl = ctx.fetchImpl ?? fetch
+  const signal = ctx.signal
   const { idToken, uid, email } = await sessionOf(ctx)
-  const { profile } = await ensureProfile({ idToken, uid, email, fetchImpl })
+  const { profile } = await ensureProfile({ idToken, uid, email, fetchImpl, signal })
   const summary = summarizeProfile(profile)
   const wanted = String(code ?? "").trim().toUpperCase().replace(/[^A-Z0-9]/g, "")
   const mode = String(action ?? "").trim().toLowerCase() || (wanted ? "redeem" : "info")
 
   if (mode === "claim") {
-    const { rows, fresh, claimed } = await pendingInvites({ uid, idToken, profile, fetchImpl })
+    const { rows, fresh, claimed } = await pendingInvites({ uid, idToken, profile, fetchImpl, signal })
     if (!fresh.length) {
       return {
         action: "claim",
@@ -265,7 +271,7 @@ export async function referralInfo({ code = "", action = "", ...ctx } = {}) {
       claimedRefs: [...claimed, ...fresh.map((f) => f.newUserUid)],
       updatedAt: Date.now(),
     }
-    await patchDoc({ path: `users/${uid}`, fields, idToken, fetchImpl })
+    await patchDoc({ path: `users/${uid}`, fields, idToken, fetchImpl, signal })
     return {
       action: "claim",
       claimed: fresh.length,
@@ -277,7 +283,7 @@ export async function referralInfo({ code = "", action = "", ...ctx } = {}) {
   }
 
   if (mode === "info") {
-    const { rows, fresh } = await pendingInvites({ uid, idToken, profile, fetchImpl })
+    const { rows, fresh } = await pendingInvites({ uid, idToken, profile, fetchImpl, signal })
     return {
       action: "info",
       ownCode: summary.referralCode,
@@ -299,7 +305,7 @@ export async function referralInfo({ code = "", action = "", ...ctx } = {}) {
   if (summary.referredBy) {
     return { action: "noop", reason: "这个账号已经兑换过邀请码", referredBy: summary.referredBy, bonusTokens: summary.bonusTokens }
   }
-  const target = await getDoc({ path: `referralCodes/${wanted}`, idToken, fetchImpl })
+  const target = await getDoc({ path: `referralCodes/${wanted}`, idToken, fetchImpl, signal })
   if (!target || !target.uid) {
     const err = new Error("这个邀请码不存在")
     err.code = "not_found"
@@ -312,14 +318,14 @@ export async function referralInfo({ code = "", action = "", ...ctx } = {}) {
   }
 
   const now = Date.now()
-  await patchDoc({ path: `users/${uid}`, fields: { referredBy: wanted, referredByUid: target.uid, updatedAt: now }, idToken, fetchImpl })
+  await patchDoc({ path: `users/${uid}`, fields: { referredBy: wanted, referredByUid: target.uid, updatedAt: now }, idToken, fetchImpl, signal })
   // The invite ledger row is create-only and keyed by the caller's uid; this is the row the
   // inviter later claims from.
   let ledger = "written"
   try {
     await patchDoc({
       path: `referrals/${uid}`,
-      idToken, fetchImpl,
+      idToken, fetchImpl, signal,
       fields: {
         referrerUid: target.uid, referrerCode: wanted, referrerName: target.displayName ?? "RusherAI member",
         referrerPhotoURL: target.photoURL ?? "", newUserUid: uid, newUserName: summary.displayName ?? "",

@@ -50,8 +50,15 @@ export function asApiError(status, payload) {
   if (AUTH_FAIL.test(code) && status === 401)
     return new ApiError(401, CODES.sessionExpired, msg || "登录已失效")
 
-  if (status === 402 || status === 429 || CREDIT.test(code) || CREDIT.test(msg))
-    return new ApiError(429, CODES.rateLimited, msg || "被上游限流", { retryAfter: 2 })
+  if (status === 402 || status === 429 || CREDIT.test(code) || CREDIT.test(msg)) {
+    // Quota/balance exhaustion vs transient rate-limit: the gateway reads 额度/余额/quota words
+    // as "broke" and fails over instead of exponentially retrying the same exhausted pool.
+    const broke = status === 402 || /insufficient_(?:balance|credit|quota)|quota_exceeded|余额不足|额度不足|次数用完/i.test(`${code} ${msg}`)
+    const message = broke
+      ? (msg || "RusherAI 额度/余额已用尽（quota exhausted），请切换账号或等待周额度刷新")
+      : (msg || "RusherAI 被上游限流（rate limited），稍后重试")
+    return new ApiError(429, CODES.rateLimited, message, { retryAfter: broke ? 60 : 2 })
+  }
 
   if (status >= 500) return new ApiError(502, CODES.upstream, msg || "上游错误")
   if (status === 404) return new ApiError(404, CODES.modelUnavailable, msg || "上游未找到该资源")
@@ -59,6 +66,12 @@ export function asApiError(status, payload) {
 }
 
 export function errorResponseOf(error) {
-  const headers = error?.retryAfter ? { "retry-after": String(error.retryAfter) } : {}
+  const headers = {}
+  if (error?.retryAfter) headers["retry-after"] = String(error.retryAfter)
+  // Anything that is NOT a real auth failure must keep the account signed in: a model-level
+  // 404, a transient 502/504 or a 429 says nothing about the credential (contract A6 / BUG#136).
+  if (error?.status !== 401 && error?.code !== CODES.sessionExpired && error?.code !== CODES.signInRequired) {
+    headers["x-magpie-sign-in"] = "kept"
+  }
   return errorResponse(error?.status, error?.code, error?.message, headers)
 }

@@ -100,7 +100,7 @@ try {
   const r5 = await mk(async () => json({ error: "rate_limit exceeded" }, 429)())("https://x/v1/chat/completions", { method: "POST", body: JSON.stringify({ model: "sol", messages: [{ role: "user", content: "hi" }] }) })
   check(r5.status === 429 && r5.headers.get("retry-after") === "2", "429 带 retry-after")
 
-  for (const name of ["rusherai_status", "rusherai_models", "rusherai_checkin", "rusherai_balance", "rusherai_referral"]) {
+  for (const name of ["status", "models", "checkin", "balance", "referral"]) {
     check(typeof hooks.tool?.[name]?.execute === "function", `工具 ${name} 存在且有 execute`)
     check(hooks.tool?.[name]?.args?.type === "object" && hooks.tool?.[name]?.args?.additionalProperties === false, `工具 ${name} args 是闭合 JSON Schema`)
   }
@@ -108,14 +108,15 @@ try {
   problems.push(`动态 import / 行为自检失败：${error?.message ?? error}`)
 }
 
-// ---------- 4. source scan ----------
+// ---------- 4. source scan (all published text, not just .mjs — BUG#168 family) ----------
 const files = []
+const scanExt = /\.(mjs|json|md|txt)$/
 const walk = (dir) => {
   for (const name of readdirSync(dir)) {
     const p = join(dir, name)
     if (name === "node_modules" || name === ".git") continue
     if (statSync(p).isDirectory()) walk(p)
-    else if (name.endsWith(".mjs")) files.push(p)
+    else if (scanExt.test(name)) files.push(p)
   }
 }
 walk(root)

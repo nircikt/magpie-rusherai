@@ -1,6 +1,6 @@
 import test from "node:test"
 import assert from "node:assert/strict"
-import { createRelay, extractText, extractUsage, buildUpstreamBody, normalizeContent, toUpstreamMessages } from "../src/relay.mjs"
+import { createRelay, extractText, extractUsage, buildUpstreamBody, normalizeContent, toUpstreamMessages, sseEvents } from "../src/relay.mjs"
 
 const sse = (events) => events.map((e) => `data: ${typeof e === "string" ? e : JSON.stringify(e)}\n\n`).join("")
 
@@ -95,6 +95,23 @@ test("429 keeps retry-after so the host can fail over", async () => {
   assert.equal(res.headers.get("retry-after"), "2")
 })
 
+test("quota exhaustion carries 额度 words and a longer retry-after so the gateway fails over", async () => {
+  const fetchImpl = fakeFetch([jsonRes({ error: "insufficient_quota: balance exhausted" }, 402)])
+  const relay = createRelay({ fetchImpl })
+  const res = await relay("https://x/v1/chat/completions", chatInit({ model: "sol", messages: [{ role: "user", content: "hi" }] }))
+  assert.equal(res.status, 429)
+  assert.equal(res.headers.get("retry-after"), "60")
+  assert.match((await res.json()).error.message, /额度|余额|quota/)
+})
+
+test("a model-level 404 keeps the account signed in (x-magpie-sign-in: kept)", async () => {
+  const fetchImpl = fakeFetch([jsonRes({ error: "This model is unavailable for free. use this slug instead: a/b" }, 404)])
+  const relay = createRelay({ fetchImpl, options: { race: 1, rounds: 1, grace: 0 } })
+  const res = await relay("https://x/v1/chat/completions", chatInit({ model: "sol", messages: [{ role: "user", content: "hi" }] }))
+  assert.equal(res.status, 404)
+  assert.equal(res.headers.get("x-magpie-sign-in"), "kept")
+})
+
 test("5xx burns the single race round (3 identical requests) and surfaces the 502", async () => {
   const fetchImpl = fakeFetch([jsonRes({ error: "boom" }, 503)])
   const relay = createRelay({ fetchImpl })
@@ -118,6 +135,65 @@ test("a turn that outlives its budget answers with the last real refusal, not 'n
   const message = (await res.json()).error.message
   assert.match(message, /上游没有应答/)
   assert.match(message, /unavailable for free/)
+})
+
+test("deadline returns even when the host fetchImpl swallows AbortSignal (P1)", async () => {
+  // A fetchImpl that ignores signal entirely and never settles on its own — like a host proxy
+  // that drops AbortSignal. The budget must still end the turn, not the inner 90 s TTFB.
+  const fetchImpl = () => new Promise(() => {})
+  const relay = createRelay({ fetchImpl, options: { deadline: 800, race: 2, grace: 0 } })
+  const started = Date.now()
+  const res = await relay("https://x/v1/chat/completions", chatInit({ model: "sol", messages: [{ role: "user", content: "hi" }] }))
+  const elapsed = Date.now() - started
+  assert.equal(res.status, 504)
+  assert.ok(elapsed < 5000, `budget must fire despite swallowed signal, took ${elapsed} ms`)
+})
+
+test("aborting mid-stream releases a blocked read() instead of hanging", async () => {
+  const ctrl = new AbortController()
+  const res = new Response(new ReadableStream({
+    start(enc) { enc.enqueue(new TextEncoder().encode(`data: ${JSON.stringify({ choices: [{ delta: { content: "first" } }] })}\n\n`)) },
+  }), { status: 200, headers: { "content-type": "text/event-stream" } })
+  const it = sseEvents(res, ctrl.signal)
+  assert.equal(JSON.parse((await it.next()).value).choices[0].delta.content, "first")
+  const pending = it.next() // read() blocks: no more bytes
+  ctrl.abort()
+  const end = await Promise.race([pending, new Promise((r) => setTimeout(() => r("hung"), 1500))])
+  assert.notEqual(end, "hung", "abort must settle the pending read promptly")
+})
+
+test("the first refusal starts a short grace; a fast sibling 200 still wins", async () => {
+  // 404 arrives at ~20 ms; a 200 lands at ~120 ms — inside the 600 ms grace window.
+  const refusal = jsonRes({ error: "This model is unavailable for free. use a/b" }, 404)
+  const hit = jsonRes({ content: "late but real" })
+  const fetchImpl = fakeFetch([refusal, async () => {
+    await new Promise((r) => setTimeout(r, 120))
+    return hit()
+  }, refusal])
+  const relay = createRelay({ fetchImpl, options: { grace: 600, deadline: 5000 } })
+  const res = await relay("https://x/v1/chat/completions", chatInit({ model: "gpt-6-astra", messages: [{ role: "user", content: "hi" }], stream: false }))
+  assert.equal(res.status, 200, "a real 200 inside the grace must still win over an early 404")
+  assert.equal((await res.json()).choices[0].message.content, "late but real")
+})
+
+test("all-404 batch returns on the first refusal + grace instead of the full budget", async () => {
+  let aborted = 0
+  let call = 0
+  const fetchImpl = async (_url, init) => {
+    const n = ++call
+    return new Promise((resolve, reject) => {
+      // First request refuses fast; the two siblings are still queueing upstream.
+      if (n === 1) { setTimeout(() => resolve(jsonRes({ error: "This model is unavailable for free. use a/b" }, 404)()), 20); return }
+      init?.signal?.addEventListener("abort", () => { aborted++; reject(new Error("aborted")) })
+    })
+  }
+  const started = Date.now()
+  const relay = createRelay({ fetchImpl, options: { race: 3, grace: 400, deadline: 8000 } })
+  const res = await relay("https://x/v1/chat/completions", chatInit({ model: "gpt-6-astra", messages: [{ role: "user", content: "hi" }] }))
+  const elapsed = Date.now() - started
+  assert.equal(res.status, 404)
+  assert.ok(elapsed < 3000, `expected early exit well under the 8 s budget, took ${elapsed} ms`)
+  assert.ok(aborted >= 1, "still-queueing siblings must be aborted on early exit")
 })
 
 test("with nothing to quote, a spent budget is an explicit timeout", async () => {
@@ -159,17 +235,21 @@ test("an error envelope inside a 200 SSE stream is reported, not swallowed", asy
   assert.match(text, /quota exhausted/)
 })
 
-test("a shut pool cools down: two empty turns, then one request per turn", async () => {
+test("a shut pool cools down with an instant cached verdict: two empty turns, then zero requests", async () => {
   let calls = 0
   const fetchImpl = async () => { calls++; return jsonRes({ error: "This model is unavailable for free. use this slug instead: a/b" }, 404)() }
   const relay = createRelay({ fetchImpl })
   const init = chatInit({ model: "gpt-6-astra", messages: [{ role: "user", content: "hi" }] })
-  assert.equal((await relay("https://x/v1/chat/completions", init)).status, 404)
+  const first = await relay("https://x/v1/chat/completions", init)
+  assert.equal(first.status, 404)
   assert.equal(calls, 3)
   assert.equal((await relay("https://x/v1/chat/completions", init)).status, 404)
   assert.equal(calls, 6)
-  assert.equal((await relay("https://x/v1/chat/completions", init)).status, 404)
-  assert.equal(calls, 7)   // cooling: one request, no race, fast fail
+  // Cooling + fresh refusal: answered from the cache in ~0 ms, no third upstream round.
+  const cached = await relay("https://x/v1/chat/completions", init)
+  assert.equal(cached.status, 404)
+  assert.equal(calls, 6)
+  assert.match((await cached.json()).error.message, /冷却中/)
 })
 
 test("extractText understands the dialects the worker may answer in", () => {

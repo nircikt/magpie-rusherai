@@ -84,13 +84,15 @@ OpenAI 兼容：`/v1/chat/completions`（流式/非流式）、`/v1/models`。�
 
 ### 工具（`magpie tools` / agent 可调）
 
-| 工具 | 作用 |
+| 工具（宿主全名） | 作用 |
 |---|---|
-| `rusherai_status` | 快速体检：worker 健康、登录状态、模型清单（`{"probe":true}` 才额外探一次聊天端点，约 45 s） |
-| `rusherai_models` | 实测可用性：默认测 `gpt-6-astra`，`models:[…]` 指定子集；上游连 404 都要 ~45 s，一次只测一个，别撞上宿主的工具时限 |
-| `rusherai_checkin` | 周额度签到（窗口滚动 + 余额报告） |
-| `rusherai_balance` | 余额、奖励、邀请次数、邀请码与分享链接 |
-| `rusherai_referral` | `action=info` 看自己的码/待领数；`action=claim` 领自己名下每个有效邀请的 5M；`code=RUSHXXXXXX` 兑换别人的码 |
+| `magpie-rusherai_status` | 快速体检：worker 健康、登录状态、模型清单（`{"probe":true}` 才额外探一次聊天端点，约 45 s） |
+| `magpie-rusherai_models` | 实测可用性：默认测 `gpt-6-astra`，`models:[…]` 一次一个（`maxItems:1`）；上游连 404 都要 ~45 s，多余的 id 在 `remaining` 里列出 |
+| `magpie-rusherai_checkin` | 周额度签到（窗口滚动 + 余额报告） |
+| `magpie-rusherai_balance` | 余额、奖励、邀请次数、邀请码与分享链接 |
+| `magpie-rusherai_referral` | `action=info` 看自己的码/待领数；`action=claim` 领自己名下每个有效邀请的 5M；`code=RUSHXXXXXX` 兑换别人的码 |
+
+> 源码里工具键写**短名**（`status/models/checkin/balance/referral`），宿主自动加 `magpie-rusherai_` 前缀；`execute` 返回普通对象（非 JSON 字符串）。登录方式含「匿名通道 / 邮箱+密码 / 注册新账号 / 粘贴 refresh token」四种。
 
 ## 四、邀请活动的真实边界（Firestore 规则实测）
 
@@ -124,15 +126,15 @@ OpenAI 兼容：`/v1/chat/completions`（流式/非流式）、`/v1/models`。�
 ## 六、未知项（不要当事实用）
 
 - **上下文/输出上限**：站点没公布，插件按 128k/32k 保守声明（`src/provider.mjs` 的 `CTX/OUT`），不是厂商数据。
-- **免费池的可用性**：`gpt-6-astra` 时通时不通，其余八个常驻 404；这是上游按请求路由的行为，插件不做「隐藏不可用模型」的抖动目录。要用 `rusherai_models` 现场测。
-- **规则会变**：上表的 403/200 是 2026-12-11 的实测快照。站点一改规则，`rusherai_referral` 的 `ledger` 字段会显示 `failed: 403 …`，不会假装成功。
-- **延迟**：免费池排队时，连「这个模型不可用」的 404 都要 **43–52 s** 才回。`magpie provider test` 的默认预算约 23 s，会显示 `no answer in 23s`；用 `rusherai_models`（单次 90 s 宽限、3 路并发）看真实结果。
+- **免费池的可用性**：`gpt-6-astra` 时通时不通，其余八个常驻 404；这是上游按请求路由的行为，插件不做「隐藏不可用模型」的抖动目录。要用 `magpie-rusherai_models` 现场测。
+- **规则会变**：上表的 403/200 是 2026-12-11 的实测快照。站点一改规则，`magpie-rusherai_referral` 的 `ledger` 字段会显示 `failed: 403 …`，不会假装成功。
+- **延迟**：免费池排队时，连「这个模型不可用」的 404 都要 **14–61 s**（p50 ~46 s）才回，这是上游服务器排队延迟、插件无法压缩。0.2.3 起：50 s 硬预算**真正生效**（不再被吞信号的 fetch 拖到 90 s）、首个拒绝后 3 s 宽限即提前退出、冷却期 0 s 缓存应答。`magpie provider test` 的 CLI 窗口约 22 s 短于上游最短 404，仍会 `no answer in 22s`（上游延迟极限）；GUI 60 s 窗口已覆盖。
 - **此刻的实测状态（2026-12-11 16:40 SGT）**：九个模型全部 `404 unavailable for free`，即上游免费池当前关闭；插件照实把上游原文回给宿主（`model_unavailable`），不降级、不重试刷量。
 
 ## 七、开发
 
 ```bash
-node --test tests/contract.test.mjs tests/relay.test.mjs tests/firebase.test.mjs   # 34 用例
+node --test tests/contract.test.mjs tests/relay.test.mjs tests/firebase.test.mjs   # 46 用例
 node scripts/check.mjs                                                             # 交付自检
 ```
 

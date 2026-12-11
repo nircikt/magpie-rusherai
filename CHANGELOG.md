@@ -1,5 +1,26 @@
 # Changelog
 
+## 0.2.3 — 2026-12-11
+
+全面自检（对照 dsh-plugin-dev 契约 + 4 路审计）后的延迟与正确性修复：
+
+- **测速延迟根治（P1）**：`raceUpstream` 此前在选出胜者后仍 `await Promise.all(全部)`，而宿主注入的 fetch ���**吞掉 AbortSignal**（陷阱 #91/#95）——被 abort 的兄弟请求不会 settle，导致 50 s 预算形同虚设、实际挂到内层 90 s。改为 `Promise.race([allDone, winner, deadline, grace])` **不再等待 Promise.all**，并把内层首字节超时按预算封顶（`min(TTFB, budget)`）。回归测试：`fetchImpl=()=>new Promise(()=>{})`（永久挂起）+ `deadline:800` → **<5 s 返回 504**（修复前挂 90 s）。
+- **提前退出宽限（grace，默认 3 s）**：首个真实拒绝到达后再等 3 s 看有没有 200，没有就立即 abort 其余在途请求并返回，不必等满 50 s。全 404 时排队中的兄弟请求被真正取消。
+- **冷却期即时应答**：进入 5 min 冷却且引用未过期时，直接返回缓存的 404（**0 s**），不再每回合烧请求；进入冷却即清零 emptyStreak，5xx 不再误累加空轮计数。
+- **流式空闲看门狗（C4）**：`sseEvents` 双 deadline——keepalive（`:` 行）只续 lastByte，真实 `data:` 才续 lastData；首字节后挂死能被空闲超时切断并 cancel reader。
+- **200 藏业务错误信封（A1）**：非流式 SSE 循环检测 `obj.error` → 归一为错误响应，不再把错误当正文吞。
+- **账号保留（A6/BUG#136）**：所有非 401/非会话失效错误带 `x-magpie-sign-in: kept`，模型级 404、502/504、429 不再误标账号失效。
+- **429 文案分层（A3）**：额度/余额耗尽（402 或 insufficient/quota_exceeded/额度不足）携带「额度/余额/quota」词 + retry-after 60，让网关换号而非指数重试；纯限流保留 retry-after 2。
+- **工具契约修正（§P5）**：源码改用**短名** `status/models/checkin/balance/referral`（宿主自动加 `magpie-rusherai_` 前缀，此前写全名会双前缀）；`execute` 返回**普通对象**而非 `JSON.stringify` 字符串；`models` 加 `maxItems:1`、`referral.code` 加 `pattern` 校验。
+- **注册登录方式（G1）**：新增「��册新账号」method（站点开放注册、无需邮箱验证），复用 `signUpWithPassword`（此前是死代码）。
+- **粘贴 token 补全邮箱（G3）**：`accounts:lookup` 把 uid 换成邮箱用于卡片显示；并 `ensureProfile` 初始化 Firestore 档案（G6）。
+- **usage 额度卡片**：60 s 成功 / 5 s 失败缓存、透传 `opts.signal`、读档前 `ensureProfile`、错误返回 `signIn:"kept"`。
+- **commit() 丢字段修复（#10）**：同一 write 同时带 fields 与 increment 时，展开为 update + transform 两条写，不再丢弃普通字段。
+- **凭据落盘 0600**：`saveAccount` 以 `{mode:0o600}` 写入。
+- **自检扫描扩面（#9）**：`check.mjs` 现扫描 `.mjs/.json/.md/.txt` 全部发布文本，不止 `.mjs`。
+- 测试 39 → **46**（新增：吞信号预算回归、grace 提前退出、全 404 取消兄弟、流空闲看门狗、kept 头、429 额度文案、commit 双写）；自检 **243** 项通过。
+- 说明：Firebase refresh token 是**永久凭据**（不轮换、仅吊销时失效），idToken 由 loader 每请求现铸，故 `expires:0`（永不调度续期）是正确形状，不伪造 1 h 到期。
+
 ## 0.2.2 — 2026-12-11
 
 - **测速不再「没有响应」**：宿主测速 60 s 就放弃，而竞速要 88–97 s 才拿到结果，宿主只能显示 `no answer in 1m0s`。现在每个回合有 **50 s 硬预算**（`deadline` 可调），到点主动 abort 全部在途请求并**先于宿主**给出回答：

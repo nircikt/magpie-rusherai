@@ -21,7 +21,12 @@ const IDLE_TIMEOUT_MS = 120_000    // max gap between two real data frames
 const RETRY_DELAY_MS = 600
 const RACE_WIDTH = 3               // identical requests per round
 const RACE_ROUNDS = 1              // the budget below leaves no room for a second round
-const COOLDOWN_MS = 5 * 60_000     // after two empty turns: one request per round, fail fast
+const COOLDOWN_MS = 5 * 60_000     // after two empty turns: serve the cached verdict instantly
+// A 200 is a fast-path hit (~4 s measured); a 404 takes 14-61 s. So once the first refusal
+// arrives, other in-flight requests get only this much grace to produce a 200 before they are
+// aborted and the real refusal is returned. Keeps the "one 200 in the batch wins" property
+// while cutting a fully-refused turn from ~50 s to ~first-404 + grace.
+const EARLY_EXIT_GRACE_MS = 3_000
 // Hosts give up on a probe at 60 s and then report "no answer"; answering first is what makes
 // the difference between a diagnosis and a shrug.
 const DEADLINE_MS = 50_000
@@ -128,21 +133,29 @@ function completionChunk(model, delta) {
 
 // ---- upstream call ------------------------------------------------------------------------
 
-// One round of identical requests; the first 200 wins and every loser is aborted (its body is
-// either cancelled or drained, so no socket is left hanging). Failure returns the most
-// informative status instead of the first one, so a mixed batch reports the real reason.
-async function raceUpstream({ fetchImpl, upstreamBody, signal, extraHeaders, width = RACE_WIDTH, budgetMs = 0 }) {
+// One round of identical requests; the first 200 wins and every loser is aborted. A refusal is
+// slow upstream (14-61 s) while a hit is fast (~4 s), so the first concrete failure starts a
+// short grace window: if no sibling produces a 200 in time, all in-flight requests are aborted
+// and the real refusal is returned instead of waiting out the whole 50 s budget. Nothing is
+// replayed after bytes reached the client, and no answer is ever invented.
+async function raceUpstream({ fetchImpl, upstreamBody, signal, extraHeaders, width = RACE_WIDTH, budgetMs = 0, graceMs = 0 }) {
   const controllers = []
   const unlinks = []
+  const settledResults = []
   let winner = null
   let winnerCtrl = null
   let deadlineHit = false
+  let releaseFirst, releaseWinner, releaseDeadline, graceTimer, deadlineTimer
+  const firstFailure = new Promise((r) => { releaseFirst = r })
+  const winnerSignal = new Promise((r) => { releaseWinner = r })
+  const deadlineSignal = new Promise((r) => { releaseDeadline = r })
 
-  let deadlineTimer
   if (budgetMs > 0) {
     deadlineTimer = setTimeout(() => {
       deadlineHit = true
       for (const ac of controllers) if (!ac.signal.aborted) ac.abort(new Error("upstream budget spent"))
+      releaseFirst()
+      releaseDeadline()
     }, budgetMs)
   }
 
@@ -156,57 +169,82 @@ async function raceUpstream({ fetchImpl, upstreamBody, signal, extraHeaders, wid
     return ac
   }
 
+  const abortLosers = (exceptCtrl) => {
+    for (const other of controllers) if (other !== exceptCtrl && !other.signal.aborted) other.abort(new Error("another attempt settled first"))
+  }
+
   const attempt = async () => {
     const ac = open()
     try {
-      const res = await callUpstream({ fetchImpl, upstreamBody, signal: ac.signal, extraHeaders })
+      const res = await callUpstream({ fetchImpl, upstreamBody, signal: ac.signal, extraHeaders, budgetMs })
       if (res.ok) {
         if (!winner) {
           winner = res
           winnerCtrl = ac
-          for (const other of controllers) if (other !== ac) other.abort(new Error("another attempt answered first"))
+          abortLosers(ac)
+          releaseWinner()
+          releaseFirst()
           return null
         }
         await res.body?.cancel().catch(() => {})
         return null
       }
       const text = await res.text().catch(() => "")
-      return { status: res.status, text }
+      const out = { status: res.status, text }
+      settledResults.push(out)
+      releaseFirst()
+      return out
     } catch (error) {
-      return { status: 0, error }
+      const out = { status: 0, error }
+      settledResults.push(out)
+      releaseFirst()
+      return out
     }
   }
 
-  let results
+  const attempts = Array.from({ length: Math.max(1, width) }, attempt)
+  const allDone = Promise.all(attempts)
+  const graceSignal = graceMs > 0
+    ? firstFailure.then(() => new Promise((r) => { graceTimer = setTimeout(r, graceMs) }))
+    : new Promise(() => {}) // never resolves when early-exit is off
   try {
-    results = await Promise.all(Array.from({ length: Math.max(1, width) }, attempt))
+    // Race the four ways a round can end. Crucially we do NOT await Promise.all afterwards:
+    // a host fetchImpl that swallows AbortSignal would keep it pending until the inner 90 s
+    // timeout, blowing the host probe window. Whichever signal fires first ends the round;
+    // abandoned attempts are released by abort + the budget-capped inner timeout, async.
+    await Promise.race([allDone, winnerSignal, deadlineSignal, graceSignal])
+    if (!winner && !deadlineHit) abortLosers(null)
   } finally {
     if (deadlineTimer) clearTimeout(deadlineTimer)
+    if (graceTimer) clearTimeout(graceTimer)
     for (const unlink of unlinks) unlink()
   }
   if (winner) return { res: winner, ctrl: winnerCtrl }
+  if (deadlineHit) return { status: 0, timeout: true }
 
-  const failures = results.filter(Boolean)
-  const withStatus = failures.filter((f) => f.status)
+  // Only consult attempts that actually settled — do not wait for swallowed-signal stragglers.
+  const withStatus = settledResults.filter((f) => f.status)
   const chosen = withStatus.find((f) => f.status !== 404) ?? withStatus[0]
   if (chosen) return { status: chosen.status, text: chosen.text }
-  if (deadlineHit) return { status: 0, timeout: true }
-  throw failures[0]?.error ?? new Error("upstream unreachable")
+  throw settledResults[0]?.error ?? new Error("upstream unreachable")
 }
 
-async function callUpstream({ fetchImpl, upstreamBody, signal, extraHeaders }) {
+async function callUpstream({ fetchImpl, upstreamBody, signal, extraHeaders, budgetMs = 0 }) {
   const outer = signal
   const ctrl = new AbortController()
   const onAbort = () => ctrl.abort(outer?.reason)
   if (outer?.aborted) ctrl.abort(outer.reason)
   else outer?.addEventListener("abort", onAbort, { once: true })
 
+  // Cap the inner timeout by the round budget so a fetchImpl that ignores AbortSignal still
+  // settles inside the host probe window instead of running the full 90 s TTFB grace.
+  const cap = budgetMs > 0 ? Math.min(TTFB_TIMEOUT_MS, budgetMs) : TTFB_TIMEOUT_MS
   let timer
   const timeout = new Promise((_, reject) => {
     timer = setTimeout(() => {
       ctrl.abort(new Error("upstream TTFB timeout"))
       reject(new Error("upstream TTFB timeout"))
-    }, TTFB_TIMEOUT_MS)
+    }, cap)
   })
   try {
     const res = await Promise.race([
@@ -233,33 +271,60 @@ async function callUpstream({ fetchImpl, upstreamBody, signal, extraHeaders }) {
 
 // ---- response translation ----------------------------------------------------------------
 
-async function* sseEvents(res, signal) {
+export async function* sseEvents(res, signal) {
   const reader = res.body.getReader()
   const decoder = new TextDecoder()
   let buffer = ""
+  let lastByte = Date.now()
   let lastData = Date.now()
-  while (true) {
-    if (signal?.aborted) { await reader.cancel().catch(() => {}); return }
-    if (Date.now() - lastData > IDLE_TIMEOUT_MS) throw new Error("upstream idle timeout")
-    const { value, done } = await reader.read()
-    if (done) break
-    buffer += decoder.decode(value, { stream: true })
-    const lines = buffer.split("\n")
-    buffer = lines.pop() ?? ""
-    for (const line of lines) {
-      const trimmed = line.trim()
-      if (!trimmed || trimmed.startsWith(":")) continue
-      if (!trimmed.startsWith("data:")) continue
-      const payload = trimmed.slice(5).trim()
-      if (!payload || payload === "[DONE]") continue
-      lastData = Date.now()
-      yield payload
-    }
+  // A blocked read() never returns, so a check placed before it cannot fire. Race each read
+  // against two deadlines: no bytes at all (socket dead) and no real `data:` frame (keepalive
+  // bytes deliberately do NOT renew this one — C4). Whichever is earlier wins; abort releases
+  // the reader.
+  let abortReject
+  const aborted = new Promise((_, reject) => { abortReject = reject })
+  const onAbort = () => {
+    reader.cancel?.().catch?.(() => {})
+    abortReject?.(signal?.reason ?? new Error("aborted"))
   }
-  const tail = buffer.trim()
-  if (tail.startsWith("data:")) {
-    const payload = tail.slice(5).trim()
-    if (payload && payload !== "[DONE]") yield payload
+  if (signal?.aborted) onAbort()
+  else signal?.addEventListener("abort", onAbort, { once: true })
+  try {
+    while (true) {
+      const waitMs = Math.max(0, Math.min(lastByte, lastData) + IDLE_TIMEOUT_MS - Date.now())
+      let idleTimer
+      const idle = new Promise((_, reject) => {
+        idleTimer = setTimeout(() => reject(new Error("upstream idle timeout")), waitMs)
+      })
+      let readResult
+      try {
+        readResult = await Promise.race([reader.read(), idle, aborted])
+      } finally {
+        clearTimeout(idleTimer)
+      }
+      const { value, done } = readResult
+      if (done) break
+      lastByte = Date.now()
+      buffer += decoder.decode(value, { stream: true })
+      const lines = buffer.split("\n")
+      buffer = lines.pop() ?? ""
+      for (const line of lines) {
+        const trimmed = line.trim()
+        if (!trimmed || trimmed.startsWith(":")) continue // keepalive: advances lastByte only
+        if (!trimmed.startsWith("data:")) continue
+        const payload = trimmed.slice(5).trim()
+        if (!payload || payload === "[DONE]") continue
+        lastData = Date.now()
+        yield payload
+      }
+    }
+    const tail = buffer.trim()
+    if (tail.startsWith("data:")) {
+      const payload = tail.slice(5).trim()
+      if (payload && payload !== "[DONE]") yield payload
+    }
+  } finally {
+    signal?.removeEventListener("abort", onAbort)
   }
 }
 
@@ -284,8 +349,18 @@ export function createRelay({ fetchImpl, options = {} }) {
     })
 
     const cooling = Date.now() < cooldownUntil
+    // Eager verdict for a known-shut pool: the last refusal is real and recent, so repeating a
+    // 45 s queue wait to learn the same thing is the definition of wasted latency. The quote
+    // carries its timestamp, and new requests still refresh cooldown, so a recovering pool is
+    // picked up within COOLDOWN_MS — no fabricated availability, just no pointless re-ask.
+    const freshRefusal = lastRefusal && Date.now() - lastRefusal.at < REFUSAL_TTL_MS ? lastRefusal : null
+    if (cooling && freshRefusal) {
+      return errorResponseOf(new ApiError(404, "model_unavailable",
+        `RusherAI: 免费池近期持续拒绝，冷却中（约 ${Math.ceil((cooldownUntil - Date.now()) / 1000)} s 后重试）。最近一次真实拒绝（${new Date(freshRefusal.at).toISOString()}）：${freshRefusal.text}`))
+    }
     const raceWidth = cooling ? 1 : Math.min(4, Math.max(1, Number(options.race) || RACE_WIDTH))
     const raceRounds = cooling ? 1 : Math.min(3, Math.max(1, Number(options.rounds) || RACE_ROUNDS))
+    const graceMs = cooling ? 0 : Math.max(0, Number(options.grace) >= 0 ? Number(options.grace) : EARLY_EXIT_GRACE_MS)
     // Hard wall-clock budget for the whole turn. A host probe gives up at 60 s and then knows
     // nothing; finishing inside that window turns "no answer" into the real upstream verdict.
     const budgetMs = Math.max(1_000, Number(options.deadline) || DEADLINE_MS)
@@ -297,7 +372,7 @@ export function createRelay({ fetchImpl, options = {} }) {
       if (remaining <= 500) break
       let raced
       try {
-        raced = await raceUpstream({ fetchImpl, upstreamBody, signal: init?.signal, width: raceWidth, budgetMs: remaining })
+        raced = await raceUpstream({ fetchImpl, upstreamBody, signal: init?.signal, width: raceWidth, budgetMs: remaining, graceMs })
       } catch (error) {
         lastError = error
         if (init?.signal?.aborted || round === raceRounds) throw error
@@ -320,7 +395,10 @@ export function createRelay({ fetchImpl, options = {} }) {
       }
       if (raced.status === 404 && !cooling) {
         emptyStreak += 1
-        if (emptyStreak >= 2) cooldownUntil = Date.now() + COOLDOWN_MS
+        if (emptyStreak >= 2) { cooldownUntil = Date.now() + COOLDOWN_MS; emptyStreak = 0 }
+      } else if (raced.status >= 500) {
+        // A transient server error is not evidence the pool is shut; don't let it feed the streak.
+        emptyStreak = 0
       }
       return errorResponseOf(apiError)
     }
@@ -365,7 +443,12 @@ export function createRelay({ fetchImpl, options = {} }) {
         let obj
         try { obj = JSON.parse(payload) } catch { continue }
         usage = extractUsage(obj) ?? usage
-        content += extractText(obj)
+        const text = extractText(obj)
+        if (text) { content += text; continue }
+        // A 200 SSE error envelope carries no content; surface its real reason instead of
+        // collapsing it into a meaningless "empty stream" 502 (parity with the streaming path).
+        const errText = typeof obj?.error === "string" ? obj.error : obj?.error?.message
+        if (errText) return errorResponseOf(asApiError(200, obj))
       }
       if (!content) return errorResponseOf(new ApiError(502, "upstream_error", "上游流为空"))
       return openAiJson({ id, model, content, usage: usage ?? estimateUsage(upstreamBody.messages, content), created })

@@ -4,7 +4,7 @@ import { mkdtempSync, writeFileSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
 import path from "node:path"
 import { checkinInfo, balanceInfo, referralInfo, loadAccount } from "../src/tools.mjs"
-import { summarizeProfile, makeReferralCode, toFirestore, fromFirestore, WEEK_MS, WEEKLY_TOKENS } from "../src/firebase.mjs"
+import { summarizeProfile, makeReferralCode, toFirestore, fromFirestore, commit, WEEK_MS, WEEKLY_TOKENS } from "../src/firebase.mjs"
 
 const UID = "uid-test-1"
 
@@ -187,4 +187,19 @@ test("loadAccount prefers the plugin's own store file", () => {
   const dir = accountDir()
   assert.equal(loadAccount({ directory: dir }).uid, UID)
   rmSync(dir, { recursive: true, force: true })
+})
+
+test("commit keeps BOTH plain fields and increments when one write carries both (#10)", async () => {
+  let body = null
+  const fetchImpl = async (_url, init) => {
+    body = JSON.parse(init.body)
+    return new Response(JSON.stringify({ commitTime: "2026-12-11T00:00:00Z" }), { status: 200 })
+  }
+  await commit({
+    idToken: "ID", fetchImpl,
+    writes: [{ update: `users/${UID}`, fields: { updatedAt: 1 }, transform: [{ field: "bonusTokens", increment: 5000000 }] }],
+  })
+  assert.equal(body.writes.length, 2, "update and transform must both survive")
+  assert.ok(body.writes.some((w) => w.update?.fields?.updatedAt), "plain field write present")
+  assert.ok(body.writes.some((w) => w.transform?.fieldTransforms?.[0]?.increment?.integerValue === "5000000"), "increment write present")
 })
