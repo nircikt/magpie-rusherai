@@ -1,0 +1,64 @@
+// Error layer — every mapping decision lives here.
+//
+// Rules that matter for this provider:
+//   * upstream `404 {"error":"This model is unavailable for free…"}` is a MODEL-level
+//     error: 404 + model_unavailable so magpie shelves that model only, never the account.
+//   * the chat endpoint is anonymous, so 401 can only mean our optional Firebase token
+//     was rejected by a *Firestore* call (tools), never by the chat relay.
+//   * 429 keeps retry-after; 5xx becomes 502 so the host retries another account.
+
+export const CODES = {
+  signInRequired: "sign_in_required",
+  sessionExpired: "session_expired",
+  rateLimited: "rate_limited",
+  modelUnavailable: "model_unavailable",
+  upstream: "upstream_error",
+  invalidRequest: "invalid_request",
+  notConfigured: "not_configured",
+}
+
+export class ApiError extends Error {
+  constructor(status, code, message, extra = {}) {
+    super(message || code)
+    this.name = "ApiError"
+    this.status = status
+    this.code = code
+    Object.assign(this, extra)
+  }
+}
+
+export function errorResponse(status, code, message, headers = {}) {
+  const safe = status >= 400 && status < 600 ? status : 502
+  return new Response(
+    JSON.stringify({ error: { message: message || code, type: "api_error", code, status: safe } }),
+    { status: safe, headers: { "content-type": "application/json", ...headers } },
+  )
+}
+
+// Exact model-level phrases only. A broad /unavailable/ would swallow "service unavailable".
+const MODEL_ONLY = /model is unavailable|model_not_found|model_not_supported|unsupported_model|not available for free|模型不存在|模型不可用|模型不支持/i
+const AUTH_FAIL = /invalid_token|invalid_grant|invalid_id_token|unauthorized|token_expired|api[_ ]?key[_ ]?not[_ ]?valid/i
+const CREDIT = /quota_exceeded|rate_limit|too many requests|insufficient_(?:balance|credit|quota)|余额不足|额度不足|次数用完/i
+
+export function asApiError(status, payload) {
+  const code = String(payload?.code ?? payload?.error?.code ?? payload?.error_code ?? "")
+  const msg = String(payload?.message ?? payload?.error?.message ?? (typeof payload?.error === "string" ? payload.error : "") ?? "")
+
+  if (MODEL_ONLY.test(code) || MODEL_ONLY.test(msg))
+    return new ApiError(404, CODES.modelUnavailable, msg || "该模型当前不可用")
+
+  if (AUTH_FAIL.test(code) && status === 401)
+    return new ApiError(401, CODES.sessionExpired, msg || "登录已失效")
+
+  if (status === 402 || status === 429 || CREDIT.test(code) || CREDIT.test(msg))
+    return new ApiError(429, CODES.rateLimited, msg || "被上游限流", { retryAfter: 2 })
+
+  if (status >= 500) return new ApiError(502, CODES.upstream, msg || "上游错误")
+  if (status === 404) return new ApiError(404, CODES.modelUnavailable, msg || "上游未找到该资源")
+  return new ApiError(status || 502, code || CODES.invalidRequest, msg || "请求失败")
+}
+
+export function errorResponseOf(error) {
+  const headers = error?.retryAfter ? { "retry-after": String(error.retryAfter) } : {}
+  return errorResponse(error?.status, error?.code, error?.message, headers)
+}

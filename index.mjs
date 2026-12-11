@@ -1,0 +1,314 @@
+// magpie-rusherai — RusherAI (rusherai.com) reverse proxy for magpie
+//
+// What the site really is (all facts measured, see README "Evidence"):
+//   * Vite/React SPA, Firebase Auth (project aichat-1a829) + Firestore for the account
+//   * every chat goes to one anonymous Cloudflare Worker:
+//       POST https://allaitools-generate.freemodels.workers.dev/api/chat
+//       {messages, modelId, thinking, deepSearch, stream}
+//     -> SSE `data: {"choices":[{"delta":{"content":…}}]}` or JSON `{content}`
+//   * allowance: 50,000,000 tokens per 7-day window, tracked client-side in Firestore
+//     `users/{uid}` (used / bonusTokens / periodStart). No server-side quota endpoint.
+//   * activity: referral code RUSHxxxxxx -> +5,000,000 bonus tokens for the inviter.
+//
+// So the plugin does three things:
+//   1. provider `rusherai` — 9 models, chat relayed through the worker, OpenAI-shaped
+//   2. auth               — optional Firebase login (needed only for balance/check-in/referral),
+//                           plus an explicit anonymous route so the provider is usable with no login
+//   3. tools + checkin    — weekly allowance roll-over ("签到"), balance, referral redeem, availability probe
+import { createRequire } from "node:module"
+import { BASE, CHAT_ENDPOINT, DEFAULT_MODEL, ICON, MODEL_IDS, PROVIDER, PROVIDER_NAME, SITE_ORIGIN, WORKER_ORIGIN, modelsForConfig, modelsForProvider } from "./src/provider.mjs"
+import { createRelay, USER_AGENT } from "./src/relay.mjs"
+import { WEEKLY_TOKENS, WEEK_MS, authRefresh, getDoc, signInWithPassword, summarizeProfile, refreshSession } from "./src/firebase.mjs"
+import { balanceInfo, checkinInfo, modelsInfo, referralInfo, saveAccount, statusInfo } from "./src/tools.mjs"
+
+const VERSION = createRequire(import.meta.url)("./package.json").version
+const USAGE_TIMEOUT_MS = 12_000
+
+export const RusherAIPlugin = async (ctx = {}, options = {}) => {
+  const fetchImpl = typeof options?.fetch === "function" ? options.fetch : globalThis.fetch
+  const relayOptions = {
+    thinking: options?.thinking === true,
+    deepSearch: options?.deepSearch === true,
+    systemPrefix: typeof options?.systemPrefix === "string" ? options.systemPrefix : "",
+  }
+  const relay = createRelay({ fetchImpl, options: relayOptions })
+  const toolCtx = (extra = {}) => ({ fetchImpl, directory: ctx?.directory ?? "", ...extra })
+
+  const loginWithPassword = async ({ email, password }) => {
+    const mail = String(email ?? "").trim()
+    const pw = String(password ?? "")
+    if (!mail.includes("@")) throw new Error("邮箱格式不对")
+    if (pw.length < 6) throw new Error("密码至少 6 位")
+    const session = await signInWithPassword({ email: mail, password: pw, fetchImpl })
+    saveAccount({ email: mail, uid: session.uid, refresh: session.refreshToken, savedAt: new Date().toISOString() })
+    // materialise the Firestore profile exactly like the site does on first load
+    let profile = null
+    try { profile = await statusProfile(session) } catch { profile = null }
+    return {
+      type: "success",
+      access: mail,
+      key: session.refreshToken,
+      refresh: "",
+      expires: 0,
+      accountId: mail,
+      uid: session.uid,
+      metadata: {
+        email: mail,
+        uid: session.uid,
+        site: SITE_ORIGIN,
+        weeklyTokens: WEEKLY_TOKENS,
+        profile: profile ?? undefined,
+        savedAt: new Date().toISOString(),
+        version: VERSION,
+      },
+    }
+  }
+
+  const statusProfile = async (session) => {
+    const account = await checkinInfo(toolCtx())
+    return account?.profile ?? null
+  }
+
+  return {
+    config: async (cfg) => {
+      cfg.provider ??= {}
+      cfg.provider[PROVIDER] ??= {
+        name: PROVIDER_NAME,
+        npm: "@ai-sdk/openai-compatible",
+        api: BASE,
+        website: SITE_ORIGIN,
+        models: modelsForConfig(),
+        searches: false,
+      }
+      cfg.provider[PROVIDER].website ??= SITE_ORIGIN
+      cfg.provider[PROVIDER].api ??= BASE
+    },
+
+    auth: {
+      provider: PROVIDER,
+      icon: ICON,
+      maxConcurrency: 1,
+
+      methods: [
+        {
+          type: "oauth",
+          label: "匿名通道（免登录直接聊天，推荐）",
+          async authorize() {
+            return {
+              url: "",
+              opened: true,
+              method: "auto",
+              instructions: "RusherAI 的聊天端点是公开的：不用登录就能用 gpt-6-astra 等模型。登录只影响额度卡片/签到/邀请奖励。",
+              callback: async () => ({
+                type: "success",
+                access: "RusherAI 匿名通道",
+                key: "anonymous",
+                refresh: "",
+                expires: 0,
+                accountId: "anonymous",
+                metadata: { site: SITE_ORIGIN, mode: "anonymous", version: VERSION },
+              }),
+            }
+          },
+        },
+        {
+          type: "oauth",
+          label: "邮箱 + 密码（Firebase 账号，解锁额度/签到/邀请）",
+          get prompts() {
+            return [
+              {
+                type: "text", key: "email", message: "RusherAI 账号邮箱", placeholder: "you@example.com",
+                validate: (v) => (String(v ?? "").includes("@") ? undefined : "邮箱格式不对"),
+              },
+              {
+                type: "password", key: "password", message: "密码", placeholder: "••••••••",
+                validate: (v) => (String(v ?? "").length >= 6 ? undefined : "至少 6 位"),
+              },
+            ]
+          },
+          async authorize(inputs) {
+            const email = String(inputs?.email ?? "").trim()
+            const password = String(inputs?.password ?? "")
+            if (!email || !password) throw new Error("邮箱或密码为空")
+            return {
+              url: "", opened: true, method: "auto",
+              instructions: "正在用 Firebase（aichat-1a829）登录，并初始化 Firestore 档案…",
+              callback: async () => loginWithPassword({ email, password }),
+            }
+          },
+        },
+        {
+          type: "oauth",
+          label: "粘贴 refresh token（已登录过的话最快）",
+          get prompts() {
+            return [
+              {
+                type: "password", key: "refresh", message: "Firebase refresh token（浏览器 localStorage 里 Firebase:…:authUser 的 refreshToken 字段）",
+                placeholder: "AMf-vB…",
+                validate: (v) => (String(v ?? "").trim().length >= 20 ? undefined : "token 太短"),
+              },
+            ]
+          },
+          async authorize(inputs) {
+            const refresh = String(inputs?.refresh ?? "").trim()
+            if (!refresh) throw new Error("token 为空")
+            return {
+              url: "", opened: true, method: "auto",
+              instructions: "正在用这个 refresh token 换 ID token 并读取 Firestore 档案…",
+              callback: async () => {
+                const fresh = await refreshSession({ refreshToken: refresh, fetchImpl })
+                saveAccount({ email: fresh.email ?? "", uid: fresh.uid, refresh: fresh.refreshToken, savedAt: new Date().toISOString() })
+                return {
+                  type: "success",
+                  access: fresh.email || fresh.uid,
+                  key: fresh.refreshToken,
+                  refresh: "",
+                  expires: 0,
+                  accountId: fresh.email || fresh.uid,
+                  uid: fresh.uid,
+                  metadata: { email: fresh.email ?? "", uid: fresh.uid, site: SITE_ORIGIN, version: VERSION },
+                }
+              },
+            }
+          },
+        },
+      ],
+
+      async loader(getAuth) {
+        const base = { baseURL: BASE, headers: { "user-agent": USER_AGENT } }
+        let auth = null
+        try { auth = await getAuth() } catch { auth = null }
+        const key = authRefresh(auth)
+        // Anonymous is a first-class route here: the chat endpoint takes no credentials.
+        if (!key || key === "anonymous") return { ...base, fetch: relay }
+        // Logged in: still no bearer needed by /api/chat, but sending the ID token keeps the
+        // request inside the account the site would have used.
+        return {
+          ...base,
+          fetch: async (input, init) => {
+            try {
+              const fresh = await refreshSession({ refreshToken: key, fetchImpl })
+              const headers = new Headers(init?.headers ?? {})
+              headers.set("authorization", `Bearer ${fresh.idToken}`)
+              return relay(input, { ...init, headers })
+            } catch {
+              return relay(input, init)
+            }
+          },
+        }
+      },
+
+      async usage(getAuth) {
+        let auth = null
+        try { auth = await getAuth() } catch { return { error: "读取登录态失败", windows: [] } }
+        const refresh = authRefresh(auth)
+        if (!refresh || refresh === "anonymous") {
+          return { plan: "RusherAI 匿名（无额度卡片）", windows: [] }
+        }
+        let timer
+        try {
+          const session = await Promise.race([
+            refreshSession({ refreshToken: refresh, fetchImpl }),
+            new Promise((_, reject) => { timer = setTimeout(() => reject(new Error("usage timeout")), USAGE_TIMEOUT_MS) }),
+          ])
+          const raw = await getDoc({ path: `users/${session.uid}`, idToken: session.idToken, fetchImpl })
+          return { plan: "RusherAI Free · 50M tokens / 7 天", windows: windowsFrom(raw) }
+        } catch (error) {
+          return { error: String(error?.message ?? error), windows: [] }
+        } finally {
+          clearTimeout(timer)
+        }
+      },
+
+      async checkin(getAuth) {
+        let auth = null
+        try { auth = await getAuth() } catch { return { outcome: "failed", message: "读取登录态失败" } }
+        const refresh = authRefresh(auth)
+        if (!refresh || refresh === "anonymous") return { outcome: "inactive", message: "匿名通道没有额度窗口，登录后才有每周 50M 签到" }
+        try {
+          const result = await checkinInfo(toolCtx())
+          return {
+            outcome: result.outcome === "claimed" ? "claimed" : result.outcome === "failed" ? "failed" : "done",
+            message: result.message,
+          }
+        } catch (error) {
+          return { outcome: "failed", message: String(error?.message ?? error) }
+        }
+      },
+    },
+
+    provider: {
+      id: PROVIDER,
+      async models() {
+        // Availability is per-request upstream (the free pool refuses some slugs), so the
+        // catalogue stays static; `rusherai_models` measures the live matrix instead.
+        return modelsForProvider()
+      },
+    },
+
+    tool: {
+      rusherai_status: {
+        description: "RusherAI 体检：worker 健康、当前登录状态、3 个代表模型的实时可用性、模型清单。",
+        args: { type: "object", properties: {}, additionalProperties: false },
+        async execute(_args, ctx = {}) {
+          return JSON.stringify(await statusInfo({ ...toolCtx(), signal: ctx.abort }))
+        },
+      },
+      rusherai_models: {
+        description: "实测 RusherAI 九个模型此刻哪些能通（每个发一句 ping，返回状态码/耗时/错误原文）。可选 models 指定子集。",
+        args: {
+          type: "object",
+          properties: { models: { type: "array", items: { type: "string" }, description: "要测的模型 id 子集，默认全部九个" } },
+          additionalProperties: false,
+        },
+        async execute(args = {}, ctx = {}) {
+          return JSON.stringify(await modelsInfo({ models: args.models, ...toolCtx(), signal: ctx.abort }))
+        },
+      },
+      rusherai_checkin: {
+        description: "RusherAI 每周额度签到：读 Firestore users/{uid}，窗口满 7 天就把 used 归零（站点同款逻辑），返回刷新前后的可用额度与下次刷新时间。需要先登录账号。",
+        args: { type: "object", properties: {}, additionalProperties: false },
+        async execute(_args, ctx = {}) {
+          return JSON.stringify(await checkinInfo({ ...toolCtx(), signal: ctx.abort }))
+        },
+      },
+      rusherai_balance: {
+        description: "RusherAI 余额：周额度已用/剩余、奖励 tokens、邀请次数与最近被邀请人、邀请码与分享链接。",
+        args: { type: "object", properties: {}, additionalProperties: false },
+        async execute(_args, ctx = {}) {
+          return JSON.stringify(await balanceInfo({ ...toolCtx(), signal: ctx.abort }))
+        },
+      },
+      rusherai_referral: {
+        description: "RusherAI 邀请活动：不带参数返回自己的邀请码/分享链接/累计奖励；带 code=RUSHXXXXXX 则把当前账号绑定到该邀请码（站点规则：邀请人 +5,000,000 tokens）。",
+        args: {
+          type: "object",
+          properties: { code: { type: "string", description: "要兑换的邀请码，形如 RUSHXXXXXX；留空只看自己的" } },
+          additionalProperties: false,
+        },
+        async execute(args = {}, ctx = {}) {
+          return JSON.stringify(await referralInfo({ code: args.code ?? "", ...toolCtx(), signal: ctx.abort }))
+        },
+      },
+    },
+
+    _internal: {
+      PROVIDER, PROVIDER_NAME, VERSION, BASE, CHAT_ENDPOINT, DEFAULT_MODEL, MODEL_IDS,
+      modelsForConfig, modelsForProvider, summarizeProfile, authRefresh, WEEK_MS, WEEKLY_TOKENS, relayOptions,
+    },
+  }
+}
+
+function windowsFrom(raw) {
+  const s = summarizeProfile(raw)
+  if (!s) return []
+  return [{
+    name: "每周额度",
+    used: s.usedPct,
+    limit: 100,
+    ...(s.periodEnds ? { resetsAt: new Date(s.periodEnds).toISOString() } : {}),
+    span: Math.round(WEEK_MS / 1000),
+    display: `${(s.available / 1e6).toFixed(2)}M / ${(s.weeklyTokens / 1e6).toFixed(2)}M`,
+    aside: s.bonusTokens ? `奖励 ${(s.bonusTokens / 1e6).toFixed(2)}M` : undefined,
+  }]
+}

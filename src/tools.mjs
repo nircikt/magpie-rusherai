@@ -1,0 +1,273 @@
+// Tools + hooks body. Everything here talks to the site's real backend:
+//   * chat availability  -> worker /api/chat
+//   * balance / check-in -> Firestore users/{uid}
+//   * referral activity  -> Firestore referralCodes / referrals
+//
+// Contract reminders: `execute(args, ctx)` returns a JSON-serialisable object (we stringify
+// at the index layer), must pass ctx.abort through, and must never invent a "claimed" result
+// when nothing was actually credited.
+import { existsSync, readFileSync, writeFileSync, mkdirSync } from "node:fs"
+import path from "node:path"
+import os from "node:os"
+import {
+  WEEK_MS, WEEKLY_TOKENS, REFERRAL_BONUS,
+  authRefresh, commit, getDoc, idTokenFrom, initialProfile, makeReferralCode,
+  patchDoc, refreshSession, runQuery, summarizeProfile, toFirestore,
+} from "./firebase.mjs"
+import { CHAT_ENDPOINT, MODEL_IDS, SITE_ORIGIN, WORKER_ORIGIN, isKnownModel } from "./provider.mjs"
+import { USER_AGENT } from "./relay.mjs"
+
+export const STORE_DIR = path.join(os.homedir(), ".config", "magpie")
+export const STORE_FILE = path.join(STORE_DIR, "rusherai-account.json")
+
+export function saveAccount(record) {
+  try {
+    mkdirSync(STORE_DIR, { recursive: true })
+    writeFileSync(STORE_FILE, JSON.stringify(record, null, 2), "utf8")
+  } catch { /* tools simply fall back to plugin-auth.json */ }
+}
+
+export function loadAccount({ directory = "" } = {}) {
+  const candidates = []
+  if (directory) candidates.push(path.join(directory, "rusherai-account.json"))
+  candidates.push(STORE_FILE)
+  for (const file of candidates) {
+    try {
+      if (!existsSync(file)) continue
+      const parsed = JSON.parse(readFileSync(file, "utf8"))
+      if (parsed && (parsed.refresh || parsed.key)) return parsed
+    } catch { /* keep looking */ }
+  }
+  // Last resort: magpie's own credential file (provider id -> record).
+  try {
+    const authFile = path.join(STORE_DIR, "plugin-auth.json")
+    if (existsSync(authFile)) {
+      const all = JSON.parse(readFileSync(authFile, "utf8"))
+      for (const [id, rec] of Object.entries(all ?? {})) {
+        if (!id.startsWith("rusherai")) continue
+        const refresh = authRefresh(rec)
+        if (refresh && refresh !== "anonymous") return { refresh, uid: rec?.uid ?? "", email: rec?.access ?? "" }
+      }
+    }
+  } catch { /* none */ }
+  return null
+}
+
+function requireAccount(ctx) {
+  const account = loadAccount({ directory: ctx?.directory ?? "" })
+  if (!account || !authRefresh(account)) {
+    const err = new Error("还没有登录 RusherAI 账号：在 magpie 的 RusherAI 卡片里用「邮箱 + 密码」登录一次（只影响额度/签到/邀请，聊天本身免登录）")
+    err.code = "sign_in_required"
+    throw err
+  }
+  return account
+}
+
+async function sessionOf(ctx) {
+  const account = requireAccount(ctx)
+  const fresh = await refreshSession({ refreshToken: authRefresh(account), fetchImpl: ctx?.fetchImpl ?? fetch })
+  if (fresh.refreshToken && fresh.refreshToken !== authRefresh(account)) {
+    saveAccount({ ...account, refresh: fresh.refreshToken, idToken: undefined, uid: fresh.uid || account.uid })
+  }
+  return { idToken: fresh.idToken, uid: fresh.uid || account.uid, email: account.email ?? "" }
+}
+
+// ---- chat availability --------------------------------------------------------------------
+
+export async function pingModel(model, { fetchImpl = fetch, signal } = {}) {
+  const started = Date.now()
+  try {
+    const res = await fetchImpl(CHAT_ENDPOINT, {
+      method: "POST",
+      headers: { "content-type": "application/json", origin: SITE_ORIGIN, "user-agent": USER_AGENT },
+      body: JSON.stringify({ messages: [{ role: "user", content: "ping" }], modelId: model, stream: false }),
+      signal,
+    })
+    const text = await res.text().catch(() => "")
+    let payload = {}
+    try { payload = JSON.parse(text) } catch { payload = { raw: text.slice(0, 200) } }
+    const message = payload?.error ?? payload?.message ?? ""
+    return {
+      model,
+      ok: res.ok,
+      status: res.status,
+      ms: Date.now() - started,
+      ...(res.ok ? {} : { error: String(message).slice(0, 240) }),
+    }
+  } catch (error) {
+    return { model, ok: false, status: 0, ms: Date.now() - started, error: String(error?.message ?? error) }
+  }
+}
+
+export async function statusInfo(ctx = {}) {
+  const fetchImpl = ctx.fetchImpl ?? fetch
+  const account = loadAccount({ directory: ctx.directory ?? "" })
+  let health = null
+  try {
+    const res = await fetchImpl(`${WORKER_ORIGIN}/`, { headers: { "user-agent": USER_AGENT }, signal: ctx.signal })
+    health = { status: res.status, body: (await res.text().catch(() => "")).slice(0, 200) }
+  } catch (error) {
+    health = { status: 0, error: String(error?.message ?? error) }
+  }
+  const probes = await Promise.all(["gpt-6-astra", "claude-opus-5.5", "kimi-k3"].map((m) => pingModel(m, { fetchImpl, signal: ctx.signal })))
+  return {
+    site: SITE_ORIGIN,
+    worker: WORKER_ORIGIN,
+    workerHealth: health,
+    chatEndpoint: CHAT_ENDPOINT,
+    models: MODEL_IDS,
+    login: account ? { email: account.email || null, uid: account.uid || null, source: "stored" } : { email: null, uid: null, source: "none" },
+    reachability: probes,
+    note: "聊天端点免登录；登录只用于额度/签到/邀请（Firestore users/{uid}）",
+  }
+}
+
+export async function modelsInfo({ models, ...ctx } = {}) {
+  const fetchImpl = ctx.fetchImpl ?? fetch
+  const list = Array.isArray(models) && models.length ? models.filter(isKnownModel) : MODEL_IDS
+  const out = []
+  for (const m of list) out.push(await pingModel(m, { fetchImpl, signal: ctx.signal }))
+  return { checkedAt: new Date().toISOString(), total: out.length, ok: out.filter((r) => r.ok).length, results: out }
+}
+
+// ---- allowance / check-in -----------------------------------------------------------------
+
+async function ensureProfile({ idToken, uid, email, displayName, fetchImpl = fetch }) {
+  const existing = await getDoc({ path: `users/${uid}`, idToken, fetchImpl })
+  if (existing) return { profile: existing, created: false }
+  const code = makeReferralCode()
+  const profile = initialProfile({ uid, email, displayName, referralCode: code })
+  await patchDoc({ path: `users/${uid}`, fields: profile, idToken, fetchImpl })
+  await patchDoc({ path: `referralCodes/${code}`, fields: { uid, displayName: profile.displayName, photoURL: "", createdAt: profile.createdAt }, idToken, fetchImpl })
+  return { profile, created: true }
+}
+
+// The site has no daily endpoint: the "activity" is a 7-day allowance window that the client
+// itself rolls over. We perform the same roll-over server-side (Firestore) and report exactly
+// what changed — no invented "+N tokens claimed today".
+export async function checkinInfo(ctx = {}) {
+  const fetchImpl = ctx.fetchImpl ?? fetch
+  const { idToken, uid, email } = await sessionOf(ctx)
+  const { profile, created } = await ensureProfile({ idToken, uid, email, fetchImpl })
+  const now = Date.now()
+  const summaryBefore = summarizeProfile(profile)
+  if (summaryBefore.windowExpired) {
+    const fields = { used: 0, weeklyTokens: WEEKLY_TOKENS, periodStart: now, updatedAt: now }
+    await patchDoc({ path: `users/${uid}`, fields, idToken, fetchImpl })
+    const after = summarizeProfile({ ...profile, ...fields })
+    return {
+      outcome: "claimed",
+      message: `周额度已刷新：used 归零，本周可用 ${WEEKLY_TOKENS.toLocaleString("en-US")} tokens（另有奖励 ${after.bonusTokens.toLocaleString("en-US")}）`,
+      profile: after,
+      rolledOver: true,
+    }
+  }
+  return {
+    outcome: created ? "created" : "already",
+    message: created
+      ? "账号档案已初始化（50M tokens/周窗口从此刻开始）"
+      : `周窗口内：剩余 ${summaryBefore.available.toLocaleString("en-US")} tokens，${formatHours(summaryBefore.msUntilReset)} 后自动刷新`,
+    profile: summaryBefore,
+    rolledOver: false,
+  }
+}
+
+export async function balanceInfo(ctx = {}) {
+  const fetchImpl = ctx.fetchImpl ?? fetch
+  const { idToken, uid, email } = await sessionOf(ctx)
+  const { profile, created } = await ensureProfile({ idToken, uid, email, fetchImpl })
+  const summary = summarizeProfile(profile)
+  let referrals = []
+  try {
+    referrals = await runQuery({ collection: "referrals", field: "referrerUid", value: uid, idToken, limit: 20, fetchImpl })
+  } catch { referrals = [] }
+  return {
+    profile: summary,
+    profileCreated: created,
+    referralCode: summary.referralCode,
+    referralLink: summary.referralCode ? `${SITE_ORIGIN}/?ref=${summary.referralCode}` : null,
+    invites: referrals.length,
+    invitees: referrals.slice(0, 10).map((r) => ({ name: r.newUserName ?? "", at: r.createdAt ?? 0 })),
+    weeklyResetInMs: summary.msUntilReset,
+  }
+}
+
+// ---- referral activity ---------------------------------------------------------------------
+
+export async function referralInfo({ code = "", ...ctx } = {}) {
+  const fetchImpl = ctx.fetchImpl ?? fetch
+  const { idToken, uid, email } = await sessionOf(ctx)
+  const { profile } = await ensureProfile({ idToken, uid, email, fetchImpl })
+  const summary = summarizeProfile(profile)
+  const wanted = String(code ?? "").trim().toUpperCase().replace(/[^A-Z0-9]/g, "")
+
+  if (!wanted) {
+    return {
+      action: "info",
+      ownCode: summary.referralCode,
+      shareUrl: summary.referralCode ? `${SITE_ORIGIN}/?ref=${summary.referralCode}` : null,
+      bonusTokens: summary.bonusTokens,
+      referralCount: summary.referralCount,
+      rule: `每接受一个邀请：邀请人 +${REFERRAL_BONUS.toLocaleString("en-US")} tokens，无上限`,
+      usage: "要兑换别人的邀请码：再带参数 code=RUSHXXXXXX 调用一次",
+    }
+  }
+
+  if (wanted.length < 4) {
+    const err = new Error("邀请码格式不对（站点格式形如 RUSHXXXXXX）")
+    err.code = "invalid_request"
+    throw err
+  }
+  if (summary.referredBy) {
+    return { action: "noop", reason: "这个账号已经兑换过邀请码", referredBy: summary.referredBy, bonusTokens: summary.bonusTokens }
+  }
+  const target = await getDoc({ path: `referralCodes/${wanted}`, idToken, fetchImpl })
+  if (!target || !target.uid) {
+    const err = new Error("这个邀请码不存在")
+    err.code = "not_found"
+    throw err
+  }
+  if (target.uid === uid) {
+    const err = new Error("不能兑换自己的邀请码")
+    err.code = "invalid_request"
+    throw err
+  }
+
+  const now = Date.now()
+  await patchDoc({ path: `users/${uid}`, fields: { referredBy: wanted, referredByUid: target.uid, updatedAt: now }, idToken, fetchImpl })
+  // Two writes in one commit: credit the referrer (increment) + record the invite.
+  const commitResult = await commit({
+    idToken,
+    fetchImpl,
+    writes: [
+      { update: `users/${target.uid}`, transform: [{ field: "bonusTokens", increment: REFERRAL_BONUS }, { field: "referralCount", increment: 1 }] },
+      {
+        update: `referrals/${uid}`,
+        fields: {
+          referrerUid: target.uid, referrerCode: wanted, referrerName: target.displayName ?? "RusherAI member",
+          referrerPhotoURL: target.photoURL ?? "", newUserUid: uid, newUserName: summary.displayName ?? "",
+          newUserPhotoURL: "", createdAt: now,
+        },
+      },
+    ],
+  })
+  return {
+    action: "redeemed",
+    code: wanted,
+    creditedTo: target.displayName || target.uid,
+    bonus: REFERRAL_BONUS,
+    profile: summarizeProfile({ ...profile, referredBy: wanted, referredByUid: target.uid }),
+    commitStatus: commitResult?.commitTime ? "ok" : "unknown",
+    note: "奖励记在邀请人名下（站点客户端同款逻辑）",
+  }
+}
+
+// ---- helpers ------------------------------------------------------------------------------
+
+export function formatHours(ms) {
+  const hours = Math.max(0, Math.round((Number(ms) || 0) / 3_600_000))
+  if (hours < 48) return `${hours} 小时`
+  return `${Math.round(hours / 24)} 天`
+}
+
+export { idTokenFrom, refreshSession, WEEK_MS, toFirestore }

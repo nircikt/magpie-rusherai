@@ -1,0 +1,43 @@
+{
+  "name": "magpie-rusherai",
+  "version": "0.1.0",
+  "description": "RusherAI (rusherai.com) reverse-proxy provider for magpie: free GPT/Claude/GLM/Kimi pool + weekly allowance tools",
+  "type": "module",
+  "main": "./index.mjs",
+  "exports": "./index.mjs",
+  "license": "MIT",
+  "engines": {
+    "node": "^22.19.0 || >=24.0.0"
+  },
+  "files": [
+    "index.mjs",
+    "src",
+    "scripts/check.mjs",
+    "README.md",
+    "CHANGELOG.md"
+  ],
+  "keywords": [
+    "magpie",
+    "magpie-plugin",
+    "provider",
+    "rusherai",
+    "openai-compatible",
+    "free-ai"
+  ],
+  "magpie": {
+    "name": "RusherAI",
+    "icon": "data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAxMjggMTI4Ij48ZGVmcz48bGluZWFyR3JhZGllbnQgaWQ9ImciIHgxPSIwIiB5MT0iMCIgeDI9IjEiIHkyPSIxIj48c3RvcCBvZmZzZXQ9IjAiIHN0b3AtY29sb3I9IiMyMmQzZWUiLz48c3RvcCBvZmZzZXQ9IjEiIHN0b3AtY29sb3I9IiM4YjVjZjYiLz48L2xpbmVhckdyYWRpZW50PjwvZGVmcz48cmVjdCB3aWR0aD0iMTI4IiBoZWlnaHQ9IjEyOCIgcng9IjI4IiBmaWxsPSIjMDkwZDBiIi8+PHBhdGggZD0iTTM0IDk2VjMyaDMwYzE0IDAgMjQgOSAyNCAyMiAwIDktNSAxNi0xMyAxOWwxNiAyM0g3Mkw1OCA3NmgtOHYyMHoiIGZpbGw9InVybCgjZykiLz48Y2lyY2xlIGN4PSI5OCIgY3k9IjMwIiByPSI2IiBmaWxsPSIjMjJkM2VlIi8+PC9zdmc+",
+    "providers": {
+      "rusherai": {
+        "id": "rusherai",
+        "name": "RusherAI",
+        "website": "https://rusherai.com"
+      }
+    },
+    "maxConcurrency": 1
+  },
+  "scripts": {
+    "test": "node --test",
+    "check": "node scripts/check.mjs"
+  }
+}

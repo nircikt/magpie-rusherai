@@ -1,0 +1,139 @@
+// Pre-release self-check: dynamic import + real contract assertions + source scan.
+// Run: node scripts/check.mjs   (exit 0 = all good)
+import { readFileSync, readdirSync, statSync } from "node:fs"
+import { join, dirname } from "node:path"
+import { fileURLToPath } from "node:url"
+
+const root = join(dirname(fileURLToPath(import.meta.url)), "..")
+const pkg = JSON.parse(readFileSync(join(root, "package.json"), "utf8"))
+const problems = []
+const ok = []
+const check = (cond, label) => (cond ? ok : problems).push(label)
+
+// ---------- 1. manifest ----------
+check(pkg.type === "module", "package.json type=module")
+check(!!pkg.main && pkg.main === pkg.exports, "main 与 exports 指向同一入口")
+check(!!pkg.magpie?.name, "magpie.name 存在（显示名）")
+check(Object.keys(pkg.magpie?.providers ?? {}).length > 0, "magpie.providers 非空")
+check((pkg.engines?.node ?? "") !== "", "engines.node 已声明")
+check(/^[a-z0-9@/._-]+$/.test(pkg.name), "package name 是 ASCII slug")
+
+// ---------- 2. icon ----------
+const icon = pkg.magpie?.icon ?? ""
+if (icon.startsWith("data:image/svg+xml")) {
+  let svg = ""
+  try { svg = Buffer.from(icon.split(",")[1], "base64").toString("utf8") } catch { /* empty */ }
+  check(svg.includes("<svg") && svg.includes("</svg>"), "SVG 图标可解码且闭合")
+  const dq = (svg.match(/"/g) ?? []).length
+  check(dq % 2 === 0, `SVG 双引号成对（${dq}）`)
+} else {
+  check(icon === "" || icon.startsWith("https://"), "图标是 https 或 data:image")
+}
+
+// ---------- 3. dynamic import + truthy assertions ----------
+let hooks = null
+try {
+  const pid = Object.keys(pkg.magpie.providers)[0]
+  const entryUrl = new URL(pkg.main ?? "./index.mjs", `file://${root}/`).href
+  const mod = await import(entryUrl)
+  const factories = Object.entries(mod).filter(([, v]) => typeof v === "function")
+  check(factories.length === 1, `入口只导出一个插件工厂（发现 ${factories.length}: ${factories.map(([n]) => n).join(",")}）`)
+  hooks = await factories[0][1]({ client: {} }, { fetch: globalThis.fetch })
+  check(typeof hooks.config === "function" && !!hooks.auth && typeof hooks.provider?.models === "function", "返回 config/auth/provider 钩子")
+  check(hooks.auth?.provider === pid, "auth.provider 与 magpie.providers 的 id 一致")
+  check(hooks.provider?.id === pid, "provider.id 与 magpie.providers 一致")
+
+  const cfg = {}
+  await hooks.config(cfg)
+  const models = cfg.provider?.[pid]?.models ?? {}
+  check(Object.keys(models).length === 9, `config 未登录也有 9 个静态模型（实际 ${Object.keys(models).length}）`)
+  for (const [id, m] of Object.entries(models)) {
+    check(typeof m.id === "string" && !!m.name, `模型 ${id} 有 id/name`)
+    check(typeof m.free === "boolean", `模型 ${id} free 是布尔`)
+    for (const k of ["text", "image", "audio", "video", "pdf"]) {
+      check(typeof m.capabilities?.input?.[k] === "boolean", `模型 ${id} capabilities.input.${k} 是布尔`)
+      check(typeof m.capabilities?.output?.[k] === "boolean", `模型 ${id} capabilities.output.${k} 是布尔`)
+    }
+    check(Array.isArray(m.modalities?.input), `模型 ${id} modalities.input 是数组`)
+    check(!!m.api?.id && m.api.id === id, `模型 ${id} 用 api.id 表达上游 id`)
+    check(!("apiId" in m), `模型 ${id} 无过时字段 apiId`)
+    check("tool_call" in m, `模型 ${id} 静态顶层用 tool_call`)
+    check(typeof m.limit?.context === "number", `模型 ${id} limit.context 是数字`)
+  }
+
+  const pm = await hooks.provider.models({}, {})
+  check(Object.keys(pm ?? {}).length === 9, "provider.models 返回 9 个动态模型")
+  check("toolcall" in (Object.values(pm)[0] ?? {}), "动态模型顶层用 toolcall（无下划线）")
+
+  const loader = await hooks.auth.loader(async () => null)
+  check(typeof loader.baseURL === "string" && typeof loader.fetch === "function", "loader 给 baseURL+fetch（匿名可用）")
+
+  // ---------- 3.5 runtime behaviour ----------
+  const { createRelay } = await import(new URL("relay.mjs", new URL("src/", entryUrl)))
+  const json = (obj, status = 200) => new Response(JSON.stringify(obj), { status, headers: { "content-type": "application/json" } })
+  const mk = (impl) => createRelay({ fetchImpl: impl })
+
+  const r1 = await mk(async () => json({ content: "pong" }))("https://x/v1/chat/completions", { method: "POST", body: JSON.stringify({ model: "gpt-6-astra", messages: [{ role: "user", content: "hi" }], stream: false }) })
+  const j1 = await r1.json()
+  check(r1.status === 200 && j1.choices?.[0]?.message?.content === "pong", "非流式上游 JSON 被包成 OpenAI completion")
+
+  const r2 = await mk(async () => json({ error: "This model is unavailable for free. use this slug instead: a/b" }, 404))("https://x/v1/chat/completions", { method: "POST", body: JSON.stringify({ model: "claude-opus-5.5", messages: [{ role: "user", content: "hi" }] }) })
+  const j2 = await r2.json()
+  check(r2.status === 404 && j2.error?.code === "model_unavailable", `模型级 404 归一为 model_unavailable（实际 ${r2.status}/${j2.error?.code}）`)
+
+  const sse = ["data: {\"choices\":[{\"delta\":{\"content\":\"a\"}}]}", "data: {\"choices\":[{\"delta\":{\"content\":\"b\"}}]}", "data: [DONE]"].join("\n\n") + "\n\n"
+  const r3 = await mk(async () => new Response(sse, { status: 200, headers: { "content-type": "text/event-stream" } }))("https://x/v1/chat/completions", { method: "POST", body: JSON.stringify({ model: "sol", messages: [{ role: "user", content: "hi" }], stream: true }) })
+  const t3 = await r3.text()
+  check(t3.includes("\"content\":\"a\"") && t3.trimEnd().endsWith("data: [DONE]"), "上游 SSE 被重建成 OpenAI 流并以 [DONE] 收尾")
+
+  let calls = 0
+  const r4 = await mk(async () => { calls++; return json({ error: "boom" }, 503) })("https://x/v1/chat/completions", { method: "POST", body: JSON.stringify({ model: "sol", messages: [{ role: "user", content: "hi" }] }) })
+  check(r4.status === 502 && calls === 2, `5xx 只重试一次且收敛为 502（实际 status=${r4.status}, calls=${calls}）`)
+
+  const r5 = await mk(async () => json({ error: "rate_limit exceeded" }, 429))("https://x/v1/chat/completions", { method: "POST", body: JSON.stringify({ model: "sol", messages: [{ role: "user", content: "hi" }] }) })
+  check(r5.status === 429 && r5.headers.get("retry-after") === "2", "429 带 retry-after")
+
+  for (const name of ["rusherai_status", "rusherai_models", "rusherai_checkin", "rusherai_balance", "rusherai_referral"]) {
+    check(typeof hooks.tool?.[name]?.execute === "function", `工具 ${name} 存在且有 execute`)
+    check(hooks.tool?.[name]?.args?.type === "object" && hooks.tool?.[name]?.args?.additionalProperties === false, `工具 ${name} args 是闭合 JSON Schema`)
+  }
+} catch (error) {
+  problems.push(`动态 import / 行为自检失败：${error?.message ?? error}`)
+}
+
+// ---------- 4. source scan ----------
+const files = []
+const walk = (dir) => {
+  for (const name of readdirSync(dir)) {
+    const p = join(dir, name)
+    if (name === "node_modules" || name === ".git") continue
+    if (statSync(p).isDirectory()) walk(p)
+    else if (name.endsWith(".mjs")) files.push(p)
+  }
+}
+walk(root)
+const forbidden = [
+  [/D:\\DSH/, "本机路径 D:\\DSH"],
+  [/C:\\Users\\/, "本机路径 C:\\Users"],
+  [/sk-[A-Za-z0-9]{20,}/, "疑似真 API key"],
+  [/eyJ[A-Za-z0-9_-]{40,}/, "疑似 JWT"],
+]
+for (const file of files) {
+  const text = readFileSync(file, "utf8")
+  for (const [re, label] of forbidden) check(!re.test(text), `${file.replace(root, ".")} 无 ${label}`)
+}
+const keyFile = join(root, "src", "firebase-key.mjs")
+const keyText = readFileSync(keyFile, "utf8")
+check(/export const API_KEY = "AIza[0-9A-Za-z_-]{30,}"/.test(keyText), "firebase-key.mjs 内置站点公开 Web API key")
+const leaks = files.filter((f) => f !== keyFile && /AIza[0-9A-Za-z_-]{30,}/.test(readFileSync(f, "utf8")))
+check(leaks.length === 0, `站点 key 只出现在 firebase-key.mjs（泄漏文件：${leaks.map((f) => f.replace(root, ".")).join(",") || "无"}）`)
+
+// ---------- report ----------
+console.log("PASS:")
+ok.forEach((x) => console.log("  ✓", x))
+if (problems.length) {
+  console.log("\nFAIL:")
+  problems.forEach((x) => console.log("  ✗", x))
+  process.exit(1)
+}
+console.log(`\n全部 ${ok.length} 项通过。`)
