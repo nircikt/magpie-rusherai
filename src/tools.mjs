@@ -128,7 +128,7 @@ export async function statusInfo(ctx = {}) {
   }
   // One probe only: the free pool takes 40-55 s to answer even a refusal, and hosts cut a
   // tool off around 55 s. The full matrix lives in `rusherai_models`.
-  const probes = await mapLimit(["gpt-6-astra"], 1, (m) => pingModel(m, { fetchImpl, signal: ctx.signal, timeoutMs: 40_000 }))
+  const probes = await mapLimit(["gpt-6-astra"], 1, (m) => pingModel(m, { fetchImpl, signal: ctx.signal, timeoutMs: 45_000 }))
   return {
     site: SITE_ORIGIN,
     worker: WORKER_ORIGIN,
