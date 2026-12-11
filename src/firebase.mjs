@@ -12,6 +12,10 @@
 //   uid,email,displayName,photoURL,referralCode,referredBy,referredByUid,
 //   weeklyTokens(5e7),used,bonusTokens,referralCount,totalUsed,periodStart,createdAt,updatedAt
 import { API_KEY } from "./firebase-key.mjs"
+import { readFileSync, writeFileSync, renameSync } from "node:fs"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
+import { createHash } from "node:crypto"
 
 export const PROJECT_ID = "aichat-1a829"
 export const WEEK_MS = 7 * 24 * 60 * 60 * 1000
@@ -78,6 +82,44 @@ export async function refreshSession({ refreshToken, fetchImpl = fetch, signal }
     uid: payload.user_id,
     expiresIn: Number(payload.expires_in) || 3600,
   }
+}
+
+// ID-token cache. The refresh token is permanent, but minting an ID token costs a securetoken
+// round-trip (~300 ms) and the gateway spawns a FRESH plugin isolate per request, so an in-memory
+// cache would never hit. The minted ID token (1 h life) is cached ON DISK keyed by a hash of the
+// refresh token, shared by every isolate, with a 60 s safety buffer before expiry. This keeps the
+// logged-in fast path (cooldown-cached chat) at ~0.05 s instead of paying a Firebase refresh first.
+const SESSION_FILE = join(tmpdir(), "magpie-rusherai-session.v1.json")
+const SESSION_IS_TEST = !!process.env.NODE_TEST_CONTEXT
+let testSessions = {}
+export function __resetSessionCache() { testSessions = {} }
+function loadSessions() {
+  if (SESSION_IS_TEST) return testSessions
+  try { const m = JSON.parse(readFileSync(SESSION_FILE, "utf8")); return m && typeof m === "object" ? m : {} } catch { return {} }
+}
+function saveSessions(map) {
+  if (SESSION_IS_TEST) { testSessions = map; return }
+  try {
+    const tmp = `${SESSION_FILE}.${process.pid}.tmp`
+    writeFileSync(tmp, JSON.stringify(map), { mode: 0o600 }) // holds a bearer ID token: owner-only
+    renameSync(tmp, SESSION_FILE)
+  } catch { /* a failed cache write must never break the request */ }
+}
+const sessionKey = (rt) => createHash("sha256").update(String(rt)).digest("hex").slice(0, 24)
+
+export async function cachedSession({ refreshToken, fetchImpl = fetch, signal }) {
+  const key = sessionKey(refreshToken)
+  const map = loadSessions()
+  const hit = map[key]
+  if (hit && hit.idToken && Number(hit.expiresAt) - 60_000 > Date.now()) {
+    return { idToken: hit.idToken, refreshToken, uid: hit.uid ?? "", expiresIn: Math.max(0, Math.round((Number(hit.expiresAt) - Date.now()) / 1000)) }
+  }
+  const fresh = await refreshSession({ refreshToken, fetchImpl, signal })
+  const now = Date.now()
+  map[key] = { idToken: fresh.idToken, uid: fresh.uid, expiresAt: now + (Number(fresh.expiresIn) || 3600) * 1000 }
+  for (const [k, v] of Object.entries(map)) if (Number(v?.expiresAt) < now) delete map[k] // prune dead entries
+  saveSessions(map)
+  return { ...fresh, refreshToken: fresh.refreshToken || refreshToken }
 }
 
 // accounts:lookup fills in the email for a bare refresh-token login (securetoken only returns
@@ -150,21 +192,25 @@ export async function patchDoc({ path, fields, idToken, fetchImpl = fetch, signa
   return fromFirestore(payload)
 }
 
-// Atomic commit (transaction). `writes` is a list of:
-//   { update: path, fields: {...}, transform: [{field, increment}] }
-// Field transforms are the REST equivalent of FieldValue.increment(). A single input write may
-// carry both plain fields and increments; the API cannot update+transform one document in one
-// op, so each expands into an update write and a separate transform write (neither is dropped).
+// Atomic commit. `writes` is a list of:
+//   { update: path, fields: {...}, transform: [{field, increment} | {field, appendMissingElements}] }
+// Field transforms are the REST equivalent of FieldValue.increment() / arrayUnion(). A single input
+// write may carry both plain fields and transforms; the API cannot update+transform one document in
+// one op, so each expands into an update write and a separate transform write (neither is dropped).
+// No currentDocument precondition is used: this project's rules reject readWrite transactions
+// (recon FIREBASE.md §5), but a blind atomic commit with transforms is allowed (measured 200).
 export async function commit({ writes, idToken, fetchImpl = fetch, signal }) {
   const ops = []
   for (const w of writes) {
     const name = `${DOC_ROOT}/${docPath(w.update)}`
     const mask = Object.keys(w.fields ?? {})
     if (mask.length) ops.push({ update: { name, fields: toFirestore(w.fields ?? {}) }, updateMask: { fieldPaths: mask } })
-    const transforms = (w.transform ?? []).map((t) => ({
-      fieldPath: t.field,
-      increment: { integerValue: String(Math.trunc(t.increment)) },
-    }))
+    const transforms = (w.transform ?? []).map((t) => {
+      if (Array.isArray(t.appendMissingElements)) {
+        return { fieldPath: t.field, appendMissingElements: { values: t.appendMissingElements.map((x) => toFirestore({ x }).x) } }
+      }
+      return { fieldPath: t.field, increment: { integerValue: String(Math.trunc(t.increment)) } }
+    })
     if (transforms.length) ops.push({ transform: { document: name, fieldTransforms: transforms } })
   }
   const res = await fetchImpl(`${FIRESTORE}:commit`, {
@@ -190,10 +236,20 @@ export async function runQuery({ collection, field, op = "EQUAL", value, limit =
     }), signal,
   })
   const text = await res.text().catch(() => "")
-  let lines
-  try { lines = text.split("\n").filter(Boolean).map((l) => JSON.parse(l)) } catch { lines = [] }
-  if (!res.ok) throw firebaseError(res.status, lines[0] ?? { message: text })
-  return lines.filter((l) => l.document).map((l) => fromFirestore(l.document))
+  // Firestore REST :runQuery is a server-streaming RPC transcoded to a JSON ARRAY of
+  // RunQueryResponse messages (recon fb.py parses with r.json(); 07_prod_evidence.py iterates
+  // the array). Parse the whole body as JSON first; only fall back to NDJSON if that fails.
+  // The old split("\n") parse threw on the real pretty-printed array and silently returned [],
+  // breaking every referral claim/balance/info read against the live API (BUG #224).
+  let rows
+  try {
+    const parsed = JSON.parse(text)
+    rows = Array.isArray(parsed) ? parsed : [parsed]
+  } catch {
+    try { rows = text.split("\n").filter(Boolean).map((l) => JSON.parse(l)) } catch { rows = [] }
+  }
+  if (!res.ok) throw firebaseError(res.status, rows[0] ?? { message: text })
+  return rows.filter((l) => l && l.document).map((l) => fromFirestore(l.document))
 }
 
 // Referral codes are `RUSH` + 6 chars of the site's own alphabet (bundle `mw()`).

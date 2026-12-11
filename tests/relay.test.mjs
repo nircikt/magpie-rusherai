@@ -293,3 +293,57 @@ test("empty upstream body becomes an explicit 502 instead of silent text", async
   const res = await relay("https://x/v1/chat/completions", chatInit({ model: "sol", messages: [{ role: "user", content: "hi" }], stream: false }))
   assert.equal(res.status, 502)
 })
+
+test("stream:true with an error FIRST frame returns the real status, not 200+[DONE] (P1-2)", async () => {
+  const fetchImpl = fakeFetch([sseRes(sse([{ error: "insufficient_quota: balance exhausted" }]))])
+  const relay = createRelay({ fetchImpl })
+  const res = await relay("https://x/v1/chat/completions", chatInit({ model: "sol", messages: [{ role: "user", content: "hi" }], stream: true }))
+  assert.equal(res.status, 429, "quota envelope must surface its real status before headers are sent")
+  assert.match(res.headers.get("content-type"), /application\/json/)
+  assert.equal(res.headers.get("x-magpie-sign-in"), "kept")
+  assert.ok(!(await res.text()).includes("[DONE]"))
+})
+
+test("stream:true with an empty upstream stream is a 502, not a successful empty 200 (P1-2)", async () => {
+  const fetchImpl = fakeFetch([sseRes("")])
+  const relay = createRelay({ fetchImpl })
+  const res = await relay("https://x/v1/chat/completions", chatInit({ model: "sol", messages: [{ role: "user", content: "hi" }], stream: true }))
+  assert.equal(res.status, 502)
+})
+
+test("stream:true mid-stream error after content closes WITHOUT [DONE] (P1-2)", async () => {
+  const fetchImpl = fakeFetch([sseRes(sse([{ choices: [{ delta: { content: "Hi" } }] }, { error: "upstream blew up" }]))])
+  const relay = createRelay({ fetchImpl })
+  const res = await relay("https://x/v1/chat/completions", chatInit({ model: "sol", messages: [{ role: "user", content: "hi" }], stream: true }))
+  assert.equal(res.status, 200, "content already reached the client; status can no longer change")
+  const text = await res.text()
+  assert.match(text, /"content":"Hi"/)
+  assert.match(text, /upstream blew up/)
+  assert.ok(!text.includes("[DONE]"), "an abnormal end must not look like a successful completion")
+})
+
+test("every chunk of one completion shares a single id (P2-2)", async () => {
+  const fetchImpl = fakeFetch([sseRes(sse([{ choices: [{ delta: { content: "Hel" } }] }, { choices: [{ delta: { content: "lo" } }] }, "[DONE]"]))])
+  const relay = createRelay({ fetchImpl })
+  const res = await relay("https://x/v1/chat/completions", chatInit({ model: "sol", messages: [{ role: "user", content: "hi" }], stream: true }))
+  const chunks = (await res.text()).split("\n\n").filter((l) => l.startsWith("data:") && !l.includes("[DONE]")).map((p) => JSON.parse(p.slice(5).trim()))
+  const ids = new Set(chunks.map((c) => c.id))
+  assert.equal(ids.size, 1, "all chunks must aggregate under one completion id")
+})
+
+test("a bare upstream 401 on the anonymous chat endpoint becomes 502+kept, never shelves the account (P2-9)", async () => {
+  const fetchImpl = fakeFetch([jsonRes({ error: "Unauthorized" }, 401)])
+  const relay = createRelay({ fetchImpl })
+  const res = await relay("https://x/v1/chat/completions", chatInit({ model: "sol", messages: [{ role: "user", content: "hi" }] }))
+  assert.equal(res.status, 502)
+  assert.equal(res.headers.get("x-magpie-sign-in"), "kept")
+})
+
+test("stream:true estimates a non-zero completion token count from the produced text (P2-1)", async () => {
+  const fetchImpl = fakeFetch([sseRes(sse([{ choices: [{ delta: { content: "hello world" } }] }, "[DONE]"]))])
+  const relay = createRelay({ fetchImpl })
+  const res = await relay("https://x/v1/chat/completions", chatInit({ model: "sol", messages: [{ role: "user", content: "hi" }], stream: true }))
+  const chunks = (await res.text()).split("\n\n").filter((l) => l.startsWith("data:") && !l.includes("[DONE]")).map((p) => JSON.parse(p.slice(5).trim()))
+  const final = chunks.at(-1)
+  assert.ok(final.usage.completion_tokens > 0, "streaming completion tokens must not be zero")
+})

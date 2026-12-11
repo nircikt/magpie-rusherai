@@ -1,5 +1,25 @@
 # Changelog
 
+## 0.2.4 — 2026-12-11
+
+第二轮全面自检（独立 fresh-eyes 审计 + 真实 API 活验）后的正确性与效率修复：
+
+- **邀请流水解析根治（P1，BUG #224）**：`runQuery` 此前按 NDJSON 逐行 `split("\n")+JSON.parse`，但真实 Firestore REST `:runQuery` 是服务端流式 RPC 转码成的 **JSON 数组**（通常 pretty-print）。逐行解析对真实响应必抛异常 → 双层 catch 静默返回 `[]`，使 `balance` 的 invites/invitees 恒 0、`action=claim` 恒回「名下还没有邀请流水」、`info` 的 pendingClaim 恒 0——邀请功能对真实 API **静默全废**，而旧测试 fake 恰按 NDJSON 造数据把 bug 固化。改为整体 `JSON.parse`（数组直接用，NDJSON 仅作回退）。**真实生产活验**：runQuery HTTP 200 响应以 `[{` 开头，新解析得 **8 条真实邀请记录**，旧 NDJSON 解析得 **0 行**；测试 fake 同步改为真实数组格式 + 新增数组/NDJSON 双格式用例。
+- **流式错误/空流不再伪装成功（P1）**：`stream:true` 时旧代码先构造 `Response(200, SSE)`，`start()` 里才发现错误信封/空流，只能补发 error 事件**且仍发 `[DONE]`**——严格消费者按 schema 拒收、宽松消费者见 `[DONE]` 判成功（A1 变体，错误被当成功的空回答）。改为**预读首个真实 data 帧**：首帧即错误信封或流为空时，在 200 头尚未发出前按**真实状态码**返回 `errorResponseOf`（与非流式路径一致）；已有正文后的中途错误发 error 事件但**不发 `[DONE]`**（异常收尾不伪装完成）。
+- **claim 原子化（P2-7）**：邀请奖励领取从「读 bonusTokens/claimedRefs → 回写绝对值」改为单次 `:commit` 原子 `increment(bonusTokens/referralCount)` + `appendMissingElements(claimedRefs)`（REST arrayUnion），并发领取或与站点端 increment 交错不再丢更新/双领。`commit()` 扩展支持 appendMissingElements 展开；不带 currentDocument 前置条件（本项目规则拒 readWrite 事务，但盲原子 commit 允许）。**真实 API 活验**：该 commit 形式 HTTP 200，transformResults `[{integerValue:"0"},{nullValue:null}]`。
+- **redeem 先写流水再绑定（P2-8）**：旧代码先绑 `referredBy` 后写 create-only 流水，流水失败则绑定永久生效、邀请人无流水可领且被邀请人无法重绑。改为先写 `referrals/{uid}`（按 uid 幂等、可重试；已存在则跳过），成功后才绑 `referredBy`；流水失败抛错且**不绑定**，可重试。
+- **登录态 idToken 落盘缓存（效率）**：refresh token 永久，但每请求现铸 idToken 要一次 securetoken 往返（~300 ms），网关每请求新 isolate 使内存缓存永不命中。新增按 refresh token 哈希键控的**落盘 idToken 缓存**（1 h 寿命、60 s 安全缓冲、原子 rename、0600），loader 与工具 `sessionOf` 共用，使登录用户的冷却快路径也回到 ~0.05 s。usage 钩子改用该缓存。
+- **usage 整段超时 + 省重复读档（P2-5/P2-6）**：12 s 预算此前只包 refreshSession，ensureProfile/getDoc 网络黑洞可无限挂；改为整段 race。并复用 ensureProfile 返回的档案，省掉对同一 `users/{uid}` 的第二次 getDoc。
+- **裸 401 不误标账号失效（P2-9）**：聊天端点匿名，上游 401 只能是 CF 挑战/worker 鉴权变化，与凭据无关。relay 专用 `upstreamError` 把上游 401 归一为 502 + kept，永久 refresh token 不被聊天侧 401 误标失效（工具层 Firestore 401 仍正常映射 session_expired）。
+- **SSE chunk id 一致（P2-2）**：同一 completion 的所有 chunk 共享一个 id（旧代码每帧现铸 id，按 id 聚合的客户端会拆成多个回答）。
+- **流式 usage 不再恒零（P2-1）**：流式累计正文再估算 completion_tokens（旧代码传空串致 completion 恒 0）；估算公式改为 prompt/completion 分别 ~4 字符/token（旧公式把回答字符混进 prompt 再减半）。
+- **reader 连接泄漏（P2-3）**：`sseEvents` 在**所有**退出路径（空闲超时/abort/正常结束/消费者取消）cancel reader，旧代码仅 abort 路径 cancel，空闲超时路径泄漏一条上游连接。
+- **非流式正文预算闸（P2-4）**：50 s 预算此前只覆盖竞速段，`stream:false` 聚合整个 SSE 无总预算，慢滴流可超宿主窗口；改为正文聚合也受剩余预算约束（到点 abort，返回已得正文或空流 502）。
+- **测试隔离（P2-10）**：`loadAccount` 支持 `accountFile` 注入，missing-credentials 用例不再回落到真实 `~/.config/magpie` 凭据库（曾在登录过的机器上变红）。
+- **显示名修正**：`claude-sonnet-5` 显示名 "Claude Sonnet 5.5" → "Claude Sonnet 5"（与 slug 一致，旧名是无证据猜测）。
+- 测试 47 → **60**（新增：runQuery 真实数组/NDJSON 双格式、流式首帧错误/空流/中途错误三态、chunk id 一致、裸 401→502+kept、流式 usage 非零、idToken 缓存命中/缓冲/按号隔离、claim 原子 commit、appendMissingElements 展开、redeem 流水失败不绑定）；自检 **243** 项通过。
+- 仍属客观受限/已披露的观察项（非 bug）：上下文 128k/输出 32k 是站点未公布下的保守猜测（README §六已声明）；冷却按池而非按模型键控；`modelsInfo` 未知 id 静默换默认；多账号时工具操作最后落盘账号。
+
 ## 0.2.3 — 2026-12-11
 
 全面自检（对照 dsh-plugin-dev 契约 + 4 路审计）后的延迟与正确性修复：

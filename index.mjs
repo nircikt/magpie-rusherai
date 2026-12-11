@@ -18,7 +18,7 @@
 import { createRequire } from "node:module"
 import { BASE, CHAT_ENDPOINT, DEFAULT_MODEL, ICON, MODEL_IDS, PROVIDER, PROVIDER_NAME, SITE_ORIGIN, WORKER_ORIGIN, modelsForConfig, modelsForProvider } from "./src/provider.mjs"
 import { createRelay, USER_AGENT } from "./src/relay.mjs"
-import { WEEKLY_TOKENS, WEEK_MS, authRefresh, getDoc, signInWithPassword, signUpWithPassword, lookupAccount, summarizeProfile, refreshSession } from "./src/firebase.mjs"
+import { WEEKLY_TOKENS, WEEK_MS, authRefresh, cachedSession, signInWithPassword, signUpWithPassword, lookupAccount, summarizeProfile, refreshSession } from "./src/firebase.mjs"
 import { balanceInfo, checkinInfo, ensureProfile, modelsInfo, referralInfo, saveAccount, statusInfo } from "./src/tools.mjs"
 
 const VERSION = createRequire(import.meta.url)("./package.json").version
@@ -230,7 +230,7 @@ export const RusherAIPlugin = async (ctx = {}, options = {}) => {
           ...base,
           fetch: async (input, init) => {
             try {
-              const fresh = await refreshSession({ refreshToken: key, fetchImpl })
+              const fresh = await cachedSession({ refreshToken: key, fetchImpl })
               const headers = new Headers(init?.headers ?? {})
               headers.set("authorization", `Bearer ${fresh.idToken}`)
               return relay(input, { ...init, headers })
@@ -256,15 +256,18 @@ export const RusherAIPlugin = async (ctx = {}, options = {}) => {
         const signal = opts?.signal
         let timer
         try {
-          const session = await Promise.race([
-            refreshSession({ refreshToken: refresh, fetchImpl, signal }),
+          // The 12 s budget covers the WHOLE read (mint + profile), not just the first await, so a
+          // network black hole in ensureProfile/getDoc cannot hang the quota card (P2-5). The minted
+          // ID token comes from the shared disk cache, and ensureProfile's returned document is reused
+          // directly instead of a second getDoc of the same users/{uid} (P2-6).
+          const value = await Promise.race([
+            (async () => {
+              const session = await cachedSession({ refreshToken: refresh, fetchImpl, signal })
+              const { profile } = await ensureProfile({ idToken: session.idToken, uid: session.uid, email: session.email ?? "", fetchImpl, signal })
+              return { plan: "RusherAI Free · 50M tokens / 7 天", windows: windowsFrom(profile) }
+            })(),
             new Promise((_, reject) => { timer = setTimeout(() => reject(new Error("usage timeout")), USAGE_TIMEOUT_MS) }),
           ])
-          // Materialise the profile exactly like the site's first load, so a fresh/pasted-token
-          // account gets a real window instead of an empty card (G6).
-          await ensureProfile({ idToken: session.idToken, uid: session.uid, email: session.email ?? "", fetchImpl, signal }).catch(() => {})
-          const raw = await getDoc({ path: `users/${session.uid}`, idToken: session.idToken, fetchImpl, signal })
-          const value = { plan: "RusherAI Free · 50M tokens / 7 天", windows: windowsFrom(raw) }
           usageCache.set(refresh, { until: now + 60_000, value })
           return value
         } catch (error) {

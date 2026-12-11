@@ -130,8 +130,8 @@ export function extractUsage(obj) {
 
 const sseChunk = (obj) => `data: ${JSON.stringify(obj)}\n\n`
 
-function completionChunk(model, delta) {
-  return { id: `chatcmpl-rusherai-${Date.now().toString(36)}`, object: "chat.completion.chunk", created: Math.floor(Date.now() / 1000), model, choices: [{ index: 0, delta, finish_reason: null }] }
+function completionChunk(model, delta, id, created) {
+  return { id, object: "chat.completion.chunk", created, model, choices: [{ index: 0, delta, finish_reason: null }] }
 }
 
 // ---- upstream call ------------------------------------------------------------------------
@@ -328,6 +328,9 @@ export async function* sseEvents(res, signal) {
     }
   } finally {
     signal?.removeEventListener("abort", onAbort)
+    // Release the upstream socket on EVERY exit (idle timeout, abort, normal end, consumer
+    // cancel). Without this the idle-timeout path left the reader holding a live connection.
+    try { reader.cancel().catch(() => {}) } catch { /* already released */ }
   }
 }
 
@@ -354,6 +357,15 @@ function saveDiskState(st) {
     writeFileSync(tmp, JSON.stringify(st), { mode: 0o600 })
     renameSync(tmp, STATE_FILE) // atomic: concurrent isolates never read a half-written file
   } catch { /* a failed hint write must never break the request */ }
+}
+
+// The chat endpoint is anonymous, so an upstream 401 here is never a credential failure (only a CF
+// challenge / worker auth change). Normalize it to 502 so the host keeps the account signed in — a
+// permanent refresh token must not be shelved by a chat-side 401. Firestore 401s in the tools layer
+// still map to session_expired via asApiError directly (that IS a real credential rejection).
+function upstreamError(status, payload) {
+  const e = asApiError(status, payload)
+  return e.status === 401 ? new ApiError(502, "upstream_error", e.message) : e
 }
 
 export function createRelay({ fetchImpl, options = {}, state }) {
@@ -409,7 +421,7 @@ export function createRelay({ fetchImpl, options = {}, state }) {
       if (raced.timeout) { lastError = new ApiError(504, CODES_TIMEOUT, "upstream budget spent"); break }
       let payload
       try { payload = JSON.parse(raced.text) } catch { payload = { error: raced.text } }
-      const apiError = asApiError(raced.status, payload)
+      const apiError = upstreamError(raced.status, payload)
       lastError = apiError
       if (raced.status === 404) { st.lastRefusal = { text: apiError.message, at: Date.now() }; persist() }
       // 404 is the pool's stochastic "not this time" (and 5xx a transient), so another round is
@@ -451,7 +463,7 @@ export function createRelay({ fetchImpl, options = {}, state }) {
       try { payload = JSON.parse(text) } catch { payload = { content: text } }
       const content = extractText(payload) || (typeof payload?.content === "string" ? payload.content : "")
       if (!content) {
-        const err = asApiError(200, payload)
+        const err = upstreamError(200, payload)
         if (err.code === "invalid_request" && !payload?.error && !payload?.code) {
           // genuinely empty answer — say so instead of returning silence
           return errorResponseOf(new ApiError(502, "upstream_error", "上游返回空内容"))
@@ -466,44 +478,86 @@ export function createRelay({ fetchImpl, options = {}, state }) {
     if (!wantStream) {
       let content = ""
       let usage = null
-      for await (const payload of sseEvents(res, init?.signal)) {
-        let obj
-        try { obj = JSON.parse(payload) } catch { continue }
-        usage = extractUsage(obj) ?? usage
-        const text = extractText(obj)
-        if (text) { content += text; continue }
-        // A 200 SSE error envelope carries no content; surface its real reason instead of
-        // collapsing it into a meaningless "empty stream" 502 (parity with the streaming path).
-        const errText = typeof obj?.error === "string" ? obj.error : obj?.error?.message
-        if (errText) return errorResponseOf(asApiError(200, obj))
-      }
+      let errRes = null
+      // The race budget covers TTFB; aggregating the whole body for a non-stream answer must also
+      // stay inside the turn budget, or a slow drip could outlive the host probe window (P2-4).
+      const bodyCtrl = new AbortController()
+      const bodySignal = init?.signal ? AbortSignal.any([init.signal, bodyCtrl.signal]) : bodyCtrl.signal
+      const bodyTimer = setTimeout(() => bodyCtrl.abort(new Error("body budget")), Math.max(1_000, deadlineAt - Date.now()))
+      try {
+        for await (const payload of sseEvents(res, bodySignal)) {
+          let obj
+          try { obj = JSON.parse(payload) } catch { continue }
+          usage = extractUsage(obj) ?? usage
+          const text = extractText(obj)
+          if (text) { content += text; continue }
+          // A 200 SSE error envelope carries no content; surface its real reason instead of
+          // collapsing it into a meaningless "empty stream" 502 (parity with the streaming path).
+          const errText = typeof obj?.error === "string" ? obj.error : obj?.error?.message
+          if (errText) { errRes = errorResponseOf(upstreamError(200, obj)); break }
+        }
+      } catch { /* body budget / abort: fall through with whatever content arrived */ }
+      finally { clearTimeout(bodyTimer) }
+      if (errRes) return errRes
       if (!content) return errorResponseOf(new ApiError(502, "upstream_error", "上游流为空"))
       return openAiJson({ id, model, content, usage: usage ?? estimateUsage(upstreamBody.messages, content), created })
     }
 
-    // Streaming: rebuild the SSE in the OpenAI dialect chunk by chunk.
+    // Streaming: peek the FIRST real data frame before committing to a 200 SSE response. An error
+    // envelope or an empty stream is then reported with its real status code while headers are still
+    // unsent (parity with the non-stream path; the old code sent 200 + error + [DONE], which strict
+    // consumers reject and lenient ones swallow as a successful empty answer — A1 variant).
+    const events = sseEvents(res, init?.signal)
+    let firstObj = null
+    while (true) {
+      const { value, done } = await events.next()
+      if (done) break
+      try { firstObj = JSON.parse(value) } catch { continue }
+      break
+    }
+    if (!firstObj) {
+      await events.return?.().catch?.(() => {})
+      return errorResponseOf(new ApiError(502, "upstream_error", "上游流没有返回任何内容"))
+    }
+    if (!extractText(firstObj)) {
+      const errText = typeof firstObj?.error === "string" ? firstObj.error : firstObj?.error?.message
+      if (errText) {
+        await events.return?.().catch?.(() => {})
+        const e = upstreamError(200, firstObj)
+        return errorResponseOf(new ApiError(e.status, e.code, errText))
+      }
+    }
+
     const stream = new ReadableStream({
       async start(controller) {
         const enc = new TextEncoder()
         let usage = null
+        let producedText = ""
         let produced = false
+        const emit = (obj) => {
+          usage = extractUsage(obj) ?? usage
+          const text = extractText(obj)
+          if (!text) {
+            const errText = typeof obj?.error === "string" ? obj.error : obj?.error?.message
+            if (errText) { const e = upstreamError(400, obj); throw new ApiError(e.status, e.code, errText) }
+            return
+          }
+          produced = true
+          producedText += text
+          controller.enqueue(enc.encode(sseChunk(completionChunk(model, { content: text }, id, created))))
+        }
         try {
-          controller.enqueue(enc.encode(sseChunk(completionChunk(model, { role: "assistant" }))))
-          for await (const payload of sseEvents(res, init?.signal)) {
+          controller.enqueue(enc.encode(sseChunk(completionChunk(model, { role: "assistant" }, id, created))))
+          emit(firstObj)
+          while (true) {
+            const { value, done } = await events.next()
+            if (done) break
             let obj
-            try { obj = JSON.parse(payload) } catch { continue }
-            usage = extractUsage(obj) ?? usage
-            const text = extractText(obj)
-            if (!text) {
-              const errText = typeof obj?.error === "string" ? obj.error : obj?.error?.message
-              if (errText) throw new ApiError(asApiError(400, obj).status, asApiError(400, obj).code, errText)
-              continue
-            }
-            produced = true
-            controller.enqueue(enc.encode(sseChunk(completionChunk(model, { content: text }))))
+            try { obj = JSON.parse(value) } catch { continue }
+            emit(obj)
           }
           if (!produced) throw new ApiError(502, "upstream_error", "上游流没有返回任何内容")
-          const finalUsage = usage ?? estimateUsage(upstreamBody.messages, "")
+          const finalUsage = usage ?? estimateUsage(upstreamBody.messages, producedText)
           controller.enqueue(enc.encode(sseChunk({
             id, object: "chat.completion.chunk", created, model,
             choices: [{ index: 0, delta: {}, finish_reason: "stop" }],
@@ -512,16 +566,14 @@ export function createRelay({ fetchImpl, options = {}, state }) {
           controller.enqueue(enc.encode("data: [DONE]\n\n"))
           controller.close()
         } catch (error) {
-          // Headers are already sent, so the only honest signal left is an SSE error event.
+          // Content already reached the client, so the status can no longer change. Emit an SSE error
+          // event and close WITHOUT [DONE]: an abnormal end must not look like a successful completion.
           const message = String(error?.message ?? error)
-          try {
-            controller.enqueue(enc.encode(sseChunk({ error: { message, type: "api_error", code: error?.code ?? "upstream_error" } })))
-            controller.enqueue(enc.encode("data: [DONE]\n\n"))
-          } catch { /* stream already cancelled */ }
+          try { controller.enqueue(enc.encode(sseChunk({ error: { message, type: "api_error", code: error?.code ?? "upstream_error" } }))) } catch { /* cancelled */ }
           try { controller.close() } catch { /* ignore */ }
         }
       },
-      cancel() { res.body?.cancel?.().catch?.(() => {}) },
+      cancel() { events.return?.().catch?.(() => {}); res.body?.cancel?.().catch?.(() => {}) },
     })
     return new Response(stream, {
       status: 200,
@@ -536,9 +588,13 @@ export function createRelay({ fetchImpl, options = {}, state }) {
 }
 
 export function estimateUsage(messages, content) {
-  const chars = (Array.isArray(messages) ? messages : []).reduce((n, m) => n + String(m?.content ?? "").length, 0) + String(content ?? "").length
-  const prompt = Math.ceil(chars * 0.25 / 2)
-  const completion = Math.ceil(String(content ?? "").length * 0.25)
+  // Rough ~4 chars/token estimate, prompt and completion counted separately (the old formula
+  // mixed completion chars into prompt and halved it). Only used when upstream sends no usage;
+  // cost is 0 so this never affects billing, but it must be consistent across stream/non-stream.
+  const promptChars = (Array.isArray(messages) ? messages : []).reduce((n, m) => n + String(m?.content ?? "").length, 0)
+  const completionChars = String(content ?? "").length
+  const prompt = Math.ceil(promptChars / 4)
+  const completion = Math.ceil(completionChars / 4)
   return { prompt_tokens: prompt, completion_tokens: completion, total_tokens: prompt + completion }
 }
 
@@ -552,8 +608,8 @@ function openAiJson({ id, model, content, usage, created }) {
 
 function syntheticStream({ id, model, content, usage, created }) {
   const body = [
-    sseChunk(completionChunk(model, { role: "assistant" })),
-    sseChunk(completionChunk(model, { content })),
+    sseChunk(completionChunk(model, { role: "assistant" }, id, created)),
+    sseChunk(completionChunk(model, { content }, id, created)),
     sseChunk({ id, object: "chat.completion.chunk", created, model, choices: [{ index: 0, delta: {}, finish_reason: "stop" }], ...(usage ? { usage } : {}) }),
     "data: [DONE]\n\n",
   ].join("")

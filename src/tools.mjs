@@ -3,15 +3,15 @@
 //   * balance / check-in -> Firestore users/{uid}
 //   * referral activity  -> Firestore referralCodes / referrals
 //
-// Contract reminders: `execute(args, ctx)` returns a JSON-serialisable object (we stringify
-// at the index layer), must pass ctx.abort through, and must never invent a "claimed" result
-// when nothing was actually credited.
+// Contract reminders: `execute(args, ctx)` returns a plain JSON-serialisable object (the host
+// serialises it; never return a JSON string), must pass ctx.abort through, and must never invent
+// a "claimed" result when nothing was actually credited.
 import { existsSync, readFileSync, writeFileSync, mkdirSync } from "node:fs"
 import path from "node:path"
 import os from "node:os"
 import {
   WEEK_MS, WEEKLY_TOKENS, REFERRAL_BONUS,
-  authRefresh, getDoc, idTokenFrom, initialProfile, makeReferralCode,
+  authRefresh, cachedSession, commit, getDoc, idTokenFrom, initialProfile, makeReferralCode,
   patchDoc, refreshSession, runQuery, summarizeProfile, toFirestore,
 } from "./firebase.mjs"
 import { CHAT_ENDPOINT, MODEL_IDS, SITE_ORIGIN, WORKER_ORIGIN, isKnownModel } from "./provider.mjs"
@@ -28,10 +28,16 @@ export function saveAccount(record) {
   } catch { /* tools simply fall back to plugin-auth.json */ }
 }
 
-export function loadAccount({ directory = "" } = {}) {
+export function loadAccount({ directory = "", accountFile } = {}) {
+  // accountFile pins the lookup to one explicit path (used by tests to isolate from the real
+  // ~/.config/magpie store); without it the normal candidate chain + plugin-auth fallback applies.
   const candidates = []
-  if (directory) candidates.push(path.join(directory, "rusherai-account.json"))
-  candidates.push(STORE_FILE)
+  if (accountFile !== undefined) {
+    candidates.push(accountFile)
+  } else {
+    if (directory) candidates.push(path.join(directory, "rusherai-account.json"))
+    candidates.push(STORE_FILE)
+  }
   for (const file of candidates) {
     try {
       if (!existsSync(file)) continue
@@ -39,6 +45,7 @@ export function loadAccount({ directory = "" } = {}) {
       if (parsed && (parsed.refresh || parsed.key)) return parsed
     } catch { /* keep looking */ }
   }
+  if (accountFile !== undefined) return null
   // Last resort: magpie's own credential file (provider id -> record).
   try {
     const authFile = path.join(STORE_DIR, "plugin-auth.json")
@@ -55,7 +62,7 @@ export function loadAccount({ directory = "" } = {}) {
 }
 
 function requireAccount(ctx) {
-  const account = loadAccount({ directory: ctx?.directory ?? "" })
+  const account = loadAccount({ directory: ctx?.directory ?? "", accountFile: ctx?.accountFile })
   if (!account || !authRefresh(account)) {
     const err = new Error("当前是匿名通道（聊天可用，但没有账号）：额度/签到/邀请需要一个 Firestore 账号，在 magpie 的 RusherAI 卡片里选「邮箱 + 密码」登录一次即可")
     err.code = "sign_in_required"
@@ -66,7 +73,7 @@ function requireAccount(ctx) {
 
 async function sessionOf(ctx) {
   const account = requireAccount(ctx)
-  const fresh = await refreshSession({ refreshToken: authRefresh(account), fetchImpl: ctx?.fetchImpl ?? fetch, signal: ctx?.signal })
+  const fresh = await cachedSession({ refreshToken: authRefresh(account), fetchImpl: ctx?.fetchImpl ?? fetch, signal: ctx?.signal })
   if (fresh.refreshToken && fresh.refreshToken !== authRefresh(account)) {
     saveAccount({ ...account, refresh: fresh.refreshToken, idToken: undefined, uid: fresh.uid || account.uid })
   }
@@ -265,20 +272,35 @@ export async function referralInfo({ code = "", action = "", ...ctx } = {}) {
       }
     }
     const bonus = fresh.length * REFERRAL_BONUS
+    const newUids = fresh.map((f) => f.newUserUid)
+    // Atomic server-side increment + arrayUnion (appendMissingElements): concurrent claims — or the
+    // site's own increment racing ours — can no longer lose updates or double-credit, which a
+    // read-modify-write of absolute values would (P2-7). No precondition: rules reject readWrite
+    // transactions here, but a blind atomic commit with transforms is allowed (recon measured 200).
+    await commit({
+      idToken, fetchImpl, signal,
+      writes: [{
+        update: `users/${uid}`,
+        fields: { updatedAt: Date.now() },
+        transform: [
+          { field: "bonusTokens", increment: bonus },
+          { field: "referralCount", increment: fresh.length },
+          { field: "claimedRefs", appendMissingElements: newUids },
+        ],
+      }],
+    })
     const fields = {
       bonusTokens: summary.bonusTokens + bonus,
       referralCount: summary.referralCount + fresh.length,
-      claimedRefs: [...claimed, ...fresh.map((f) => f.newUserUid)],
-      updatedAt: Date.now(),
+      claimedRefs: [...claimed, ...newUids],
     }
-    await patchDoc({ path: `users/${uid}`, fields, idToken, fetchImpl, signal })
     return {
       action: "claim",
       claimed: fresh.length,
       bonus,
       claimable: fresh.map((f) => ({ uid: f.newUserUid, name: f.newUserName ?? "", at: f.createdAt ?? 0 })),
       profile: summarizeProfile({ ...profile, ...fields }),
-      note: `邀请人自领：每个有效邀请 +${REFERRAL_BONUS.toLocaleString("en-US")} tokens（写回自己的 bonusTokens）`,
+      note: `邀请人自领：每个有效邀请 +${REFERRAL_BONUS.toLocaleString("en-US")} tokens（原子 increment 写回自己的 bonusTokens）`,
     }
   }
 
@@ -318,23 +340,30 @@ export async function referralInfo({ code = "", action = "", ...ctx } = {}) {
   }
 
   const now = Date.now()
-  await patchDoc({ path: `users/${uid}`, fields: { referredBy: wanted, referredByUid: target.uid, updatedAt: now }, idToken, fetchImpl, signal })
-  // The invite ledger row is create-only and keyed by the caller's uid; this is the row the
-  // inviter later claims from.
-  let ledger = "written"
-  try {
-    await patchDoc({
-      path: `referrals/${uid}`,
-      idToken, fetchImpl, signal,
-      fields: {
-        referrerUid: target.uid, referrerCode: wanted, referrerName: target.displayName ?? "RusherAI member",
-        referrerPhotoURL: target.photoURL ?? "", newUserUid: uid, newUserName: summary.displayName ?? "",
-        newUserPhotoURL: "", createdAt: now,
-      },
-    })
-  } catch (error) {
-    ledger = `failed: ${error?.status ?? ""} ${error?.message ?? error}`.trim()
+  // Write the create-only ledger row FIRST (keyed by the caller's uid, so it is idempotent and safe
+  // to retry). If it fails the account is NOT yet bound, so the user can retry; binding referredBy
+  // first would permanently lock the relation even when the ledger write failed, leaving the inviter
+  // unable to ever claim and the invitee unable to re-bind (P2-8).
+  const existingLedger = await getDoc({ path: `referrals/${uid}`, idToken, fetchImpl, signal }).catch(() => null)
+  let ledger = existingLedger ? "exists" : "written"
+  if (!existingLedger) {
+    try {
+      await patchDoc({
+        path: `referrals/${uid}`,
+        idToken, fetchImpl, signal,
+        fields: {
+          referrerUid: target.uid, referrerCode: wanted, referrerName: target.displayName ?? "RusherAI member",
+          referrerPhotoURL: target.photoURL ?? "", newUserUid: uid, newUserName: summary.displayName ?? "",
+          newUserPhotoURL: "", createdAt: now,
+        },
+      })
+    } catch (error) {
+      const err = new Error(`邀请流水写入失败，尚未绑定邀请关系，可重试：${error?.message ?? error}`)
+      err.code = "upstream_error"
+      throw err
+    }
   }
+  await patchDoc({ path: `users/${uid}`, fields: { referredBy: wanted, referredByUid: target.uid, updatedAt: now }, idToken, fetchImpl, signal })
   return {
     action: "redeemed",
     code: wanted,

@@ -1,10 +1,12 @@
-import test from "node:test"
+import test, { beforeEach } from "node:test"
 import assert from "node:assert/strict"
 import { mkdtempSync, writeFileSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
 import path from "node:path"
 import { checkinInfo, balanceInfo, referralInfo, loadAccount } from "../src/tools.mjs"
-import { summarizeProfile, makeReferralCode, toFirestore, fromFirestore, commit, WEEK_MS, WEEKLY_TOKENS } from "../src/firebase.mjs"
+import { summarizeProfile, makeReferralCode, toFirestore, fromFirestore, commit, runQuery, cachedSession, __resetSessionCache, WEEK_MS, WEEKLY_TOKENS } from "../src/firebase.mjs"
+
+beforeEach(() => { __resetSessionCache() })
 
 const UID = "uid-test-1"
 
@@ -26,7 +28,7 @@ function fakeFirestore({ profile, codeDoc = null, fail = null } = {}) {
       return new Response(JSON.stringify({ id_token: "ID-TOKEN", refresh_token: "REFRESH-TOKEN-VALUE", user_id: UID, expires_in: "3600" }), { status: 200, headers: { "content-type": "application/json" } })
     }
     if (url.includes(":commit")) return new Response(JSON.stringify({ commitTime: "2026-12-11T00:00:00Z" }), { status: 200 })
-    if (url.includes(":runQuery")) return new Response(JSON.stringify({ document: { fields: toFirestore({ referrerUid: UID, newUserUid: UID, newUserName: "Bob", createdAt: Date.now() }) } }) + "\n", { status: 200 })
+    if (url.includes(":runQuery")) return new Response(JSON.stringify([{ document: { fields: toFirestore({ referrerUid: UID, newUserUid: UID, newUserName: "Bob", createdAt: Date.now() }) } }]), { status: 200, headers: { "content-type": "application/json" } })
     if (url.includes("referrals/")) {
       if (method === "PATCH") return new Response(JSON.stringify({ fields: toFirestore({ ok: true }) }), { status: 200 })
       return new Response("{}", { status: 404 })
@@ -139,7 +141,7 @@ test("referral redeem binds the invite relation and writes the create-only ledge
   rmSync(dir, { recursive: true, force: true })
 })
 
-test("referral claim credits the inviter from their own document only", async () => {
+test("referral claim credits the inviter via an atomic :commit (increment + arrayUnion), not a RMW PATCH", async () => {
   const dir = accountDir()
   const fetchImpl = fakeFirestore({ profile: baseProfile({ referralCount: 0, bonusTokens: 0 }) })
   const result = await referralInfo({ action: "claim", directory: dir, fetchImpl })
@@ -147,10 +149,13 @@ test("referral claim credits the inviter from their own document only", async ()
   assert.equal(result.claimed, 1)
   assert.equal(result.bonus, 5_000_000)
   assert.equal(result.profile.bonusTokens, 5_000_000)
-  const patch = fetchImpl.calls.find((c) => c.method === "PATCH" && c.url.includes(`users/${UID}`))
-  const body = JSON.parse(patch.body)
-  assert.equal(body.fields.bonusTokens.integerValue, "5000000")
-  assert.ok(body.fields.claimedRefs.arrayValue.values.length === 1)
+  const commitCall = fetchImpl.calls.find((c) => c.url.includes(":commit"))
+  assert.ok(commitCall, "claim must use an atomic :commit")
+  const tf = JSON.parse(commitCall.body).writes.find((w) => w.transform).transform.fieldTransforms
+  assert.ok(tf.some((t) => t.fieldPath === "bonusTokens" && t.increment.integerValue === "5000000"))
+  assert.ok(tf.some((t) => t.fieldPath === "referralCount" && t.increment.integerValue === "1"))
+  assert.ok(tf.some((t) => t.fieldPath === "claimedRefs" && t.appendMissingElements.values.length === 1))
+  assert.equal(fetchImpl.calls.some((c) => c.method === "PATCH" && c.url.includes(`users/${UID}`)), false, "no absolute-value PATCH of the users doc")
   rmSync(dir, { recursive: true, force: true })
 })
 
@@ -174,7 +179,19 @@ test("referral refuses an unknown code and a self-redeem", async () => {
 
 test("missing credentials produce a clear sign-in error, not a stack trace", async () => {
   const dir = mkdtempSync(path.join(tmpdir(), "rusherai-empty-"))
-  await assert.rejects(() => checkinInfo({ directory: dir, fetchImpl: fakeFirestore({ profile: null }) }), /登录/)
+  // accountFile pins the lookup to a nonexistent path so the test never falls through to the real
+  // ~/.config/magpie store on a machine that has logged in (P2-10 test isolation).
+  const accountFile = path.join(dir, "absent-account.json")
+  await assert.rejects(() => checkinInfo({ directory: dir, accountFile, fetchImpl: fakeFirestore({ profile: null }) }), /登录/)
+  rmSync(dir, { recursive: true, force: true })
+})
+
+test("redeem writes the ledger BEFORE binding, and a ledger failure leaves the account unbound (P2-8)", async () => {
+  const dir = accountDir()
+  // Fail only the create-only ledger PATCH; the users-doc bind must never happen.
+  const fetchImpl = fakeFirestore({ profile: baseProfile(), codeDoc: { uid: "inviter-1", displayName: "Alice" }, fail: (url, method) => method === "PATCH" && url.includes(`referrals/${UID}`) })
+  await assert.rejects(() => referralInfo({ code: "rushxyz789", directory: dir, fetchImpl }), /流水/)
+  assert.equal(fetchImpl.calls.some((c) => c.method === "PATCH" && c.url.includes(`users/${UID}`) && c.url.includes("referredBy")), false, "must not bind referredBy when the ledger failed")
   rmSync(dir, { recursive: true, force: true })
 })
 
@@ -202,4 +219,72 @@ test("commit keeps BOTH plain fields and increments when one write carries both 
   assert.equal(body.writes.length, 2, "update and transform must both survive")
   assert.ok(body.writes.some((w) => w.update?.fields?.updatedAt), "plain field write present")
   assert.ok(body.writes.some((w) => w.transform?.fieldTransforms?.[0]?.increment?.integerValue === "5000000"), "increment write present")
+})
+
+test("commit expands appendMissingElements into a REST arrayUnion fieldTransform", async () => {
+  let body = null
+  const fetchImpl = async (_url, init) => {
+    body = JSON.parse(init.body)
+    return new Response(JSON.stringify({ commitTime: "2026-12-11T00:00:00Z" }), { status: 200 })
+  }
+  await commit({
+    idToken: "ID", fetchImpl,
+    writes: [{ update: `users/${UID}`, fields: { updatedAt: 1 }, transform: [{ field: "claimedRefs", appendMissingElements: ["u2", "u3"] }] }],
+  })
+  const tf = body.writes.find((w) => w.transform).transform.fieldTransforms
+  assert.equal(tf[0].fieldPath, "claimedRefs")
+  assert.deepEqual(tf[0].appendMissingElements.values, [{ stringValue: "u2" }, { stringValue: "u3" }])
+})
+
+// A securetoken-only fake that counts mints and lets the test set the ID-token lifetime.
+function tokenFake(expiresIn = "3600") {
+  const calls = []
+  const fn = async (url) => {
+    calls.push(url)
+    return new Response(JSON.stringify({ id_token: "ID-TOKEN", refresh_token: "REFRESH-TOKEN-VALUE", user_id: UID, expires_in: expiresIn }), { status: 200, headers: { "content-type": "application/json" } })
+  }
+  fn.calls = calls
+  return fn
+}
+
+test("cachedSession reuses a fresh ID token: no second securetoken round-trip", async () => {
+  const fetchImpl = tokenFake("3600")
+  const a = await cachedSession({ refreshToken: "REFRESH-TOKEN-VALUE", fetchImpl })
+  const b = await cachedSession({ refreshToken: "REFRESH-TOKEN-VALUE", fetchImpl })
+  assert.equal(a.idToken, "ID-TOKEN")
+  assert.equal(b.idToken, "ID-TOKEN")
+  assert.equal(fetchImpl.calls.length, 1, "the second call must hit the cache, not Firebase")
+})
+
+test("cachedSession re-mints inside the 60s expiry buffer (expires_in=30 never counts as fresh)", async () => {
+  const fetchImpl = tokenFake("30")
+  await cachedSession({ refreshToken: "REFRESH-TOKEN-VALUE", fetchImpl })
+  await cachedSession({ refreshToken: "REFRESH-TOKEN-VALUE", fetchImpl })
+  assert.equal(fetchImpl.calls.length, 2, "a token expiring within the buffer must be refreshed")
+})
+
+test("cachedSession keys the cache by refresh token, so two accounts mint independently", async () => {
+  const fetchImpl = tokenFake("3600")
+  await cachedSession({ refreshToken: "ACCOUNT-A", fetchImpl })
+  await cachedSession({ refreshToken: "ACCOUNT-B", fetchImpl })
+  await cachedSession({ refreshToken: "ACCOUNT-A", fetchImpl })
+  assert.equal(fetchImpl.calls.length, 2, "A cached after its first mint; B mints once")
+})
+
+test("runQuery parses the real Firestore JSON-array response (pretty-printed), not NDJSON (#224)", async () => {
+  const doc = { fields: toFirestore({ referrerUid: UID, newUserUid: "u2", newUserName: "Bob", createdAt: 1 }) }
+  // Google REST transcodes the server-streaming runQuery into a JSON ARRAY, usually pretty-printed.
+  const prettyArray = JSON.stringify([{ document: doc }, { readTime: "2026-12-11T00:00:00Z" }], null, 2)
+  const fetchImpl = async () => new Response(prettyArray, { status: 200, headers: { "content-type": "application/json" } })
+  const rows = await runQuery({ collection: "referrals", field: "referrerUid", value: UID, idToken: "ID", fetchImpl })
+  assert.equal(rows.length, 1, "the document row must survive; the readTime-only row is skipped")
+  assert.equal(rows[0].newUserUid, "u2")
+})
+
+test("runQuery still accepts a compact array and an NDJSON fallback", async () => {
+  const doc = { fields: toFirestore({ newUserUid: "u3" }) }
+  const compact = async () => new Response(JSON.stringify([{ document: doc }]), { status: 200 })
+  assert.equal((await runQuery({ collection: "referrals", field: "referrerUid", value: UID, idToken: "ID", fetchImpl: compact }))[0].newUserUid, "u3")
+  const ndjson = async () => new Response(JSON.stringify({ document: doc }) + "\n", { status: 200 })
+  assert.equal((await runQuery({ collection: "referrals", field: "referrerUid", value: UID, idToken: "ID", fetchImpl: ndjson }))[0].newUserUid, "u3")
 })

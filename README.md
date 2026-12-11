@@ -147,11 +147,11 @@ src/tools.mjs        体检、模型矩阵、签到、余额、邀请
 src/firebase-key.mjs 站点公开的 Firebase Web API key（唯一持有处）
 ```
 
-## 八、验收记录（2026-12-11 18:23 SGT，本机实测，0.2.3 @ ed33a4d）
+## 八、验收记录（2026-12-11 18:50 SGT，本机实测，0.2.4）
 
 | 步骤 | 命令 | 结果 |
 |---|---|---|
-| 安装 | `magpie plugin add github:nircikt/magpie-rusherai#ed33a4d` | `(magpie-rusherai 0.2.3)  on` |
+| 安装 | `magpie plugin add github:nircikt/magpie-rusherai` | `(magpie-rusherai 0.2.4)  on` |
 | 工具名 | `magpie plugin list` | `magpie-rusherai_status / _models / _checkin / _balance / _referral`（**单前缀**，0.2.2 的双前缀 `_rusherai_status` 已修） |
 | 登录 | `magpie plugin login rusherai` → 选 1 | `✓ signed in to RusherAI` |
 | 体检工具 | `magpie tool magpie-rusherai_status` | **0.67 s** 返回健康 200 + 9 模型 + 登录态（普通对象，非 JSON 字符串） |
@@ -159,11 +159,15 @@ src/firebase-key.mjs 站点公开的 Firebase Web API key（唯一持有处）
 | 反代 REQ2 | 同上 | **47.7 s** 真实 404（建立冷却，落盘） |
 | **反代 REQ3（冷却缓存）** | 同上 | **0.05 s** 缓存 404「免费池近期持续拒绝，冷却中（约 286 s 后重试）」+ 最近真实拒绝原文与时间戳，**0 上游请求** |
 | **反代 REQ4** | 同上 | **0.06 s** 同样命中落盘冷却缓存 |
+| **流式冷启动** | 同上 `stream:true` | HTTP 200 SSE，TTFB **3.07 s**（role 帧），总 **44.2 s**，末帧为真实拒绝的 SSE 错误事件 |
+| **流式冷却缓存** | 同上 `stream:true` | **404 JSON，0.061 s**，含真实拒绝 + 冷却倒计时（网关对即时 404 透传，SDK 按 APIError 处理） |
+| **邀请流水真实解析（#224）** | 真实 Firestore `:runQuery referrals`（recon 账号 a，经代理） | HTTP 200 响应以 `[{` 开头（JSON 数组）；**新解析 8 条真实记录 / 旧 NDJSON 解析 0 行** |
+| **claim 原子 commit** | 真实 `:commit` increment + appendMissingElements | HTTP **200**，transformResults `[{integerValue:"0"},{nullValue:null}]`（真实 API 接受该形式） |
 | 延迟根治对照 | 0.2.2/globalThis 版：第三回合仍重新竞速 → 504 → 网关重试放大到 **70 s**（routing `tries=2 again=1 codes=504,499`） | 0.2.3 落盘版：第三回合起 **0.05 s**，`tries=1 again=0`，不再重试放大 |
 | 吞信号预算回归 | `fetchImpl=()=>new Promise(()=>{})` + `deadline:800` | **<5 s 返回 504**（修复前挂到内层 90 s） |
-| 单元测试 | `node --test tests/*.test.mjs` | **47/47 通过** |
+| 单元测试 | `node --test tests/*.test.mjs` | **60/60 通过** |
 | 交付自检 | `node scripts/check.mjs` | **243 项全部通过** |
 
-> 上游免费池排队延迟（404 p50 ~46 s）是服务器行为，插件无法压缩；0.2.3 的价值在于：① 50 s 硬预算**真正生效**（不再被吞信号的 fetch 拖到 90 s）；② 首个拒绝后 3 s 宽限提前退出；③ **落盘冷却缓存让第二回合之后的请求 0 s 应答**，并消除 504 触发的网关重试放大。
+> 上游免费池排队延迟（404 p50 ~46 s）是服务器行为，插件无法压缩；插件的价值在于：① 50 s 硬预算**真正生效**（不再被吞信号的 fetch 拖到 90 s）；② 首个拒绝后 3 s 宽限提前退出；③ **落盘冷却缓存让第二回合之后的请求 0 s 应答**，并消除 504 触发的网关重试放大；④ 0.2.4 修复邀请流水对真实 API 静默全废（#224）、流式错误伪装成功、claim 并发双领，并把登录态 idToken 落盘缓存使快路径不再付 Firebase 往返。
 
 MIT.

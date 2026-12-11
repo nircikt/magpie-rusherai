@@ -32,7 +32,7 @@ const OUT = 32_768
 export const MODEL_DEFS = [
   { id: "gpt-6-astra", name: "GPT 6 Astra", vendor: "OpenAI", reasoning: true, badge: "FLAGSHIP" },
   { id: "claude-opus-5.5", name: "Claude Opus 5.5", vendor: "Anthropic", reasoning: true, badge: "PRO" },
-  { id: "claude-sonnet-5", name: "Claude Sonnet 5.5", vendor: "Anthropic", reasoning: true, badge: "PRO" },
+  { id: "claude-sonnet-5", name: "Claude Sonnet 5", vendor: "Anthropic", reasoning: true, badge: "PRO" },
   { id: "sol", name: "GPT 5.6 Sol", vendor: "OpenAI", reasoning: false, badge: "FAST" },
   { id: "terra", name: "GPT 5.6 Terra", vendor: "OpenAI", reasoning: true, badge: "THINKER" },
   { id: "claude-fable-5", name: "Claude Fable 5", vendor: "Anthropic", reasoning: false, badge: "CREATIVE" },
