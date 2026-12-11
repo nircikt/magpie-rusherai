@@ -17,7 +17,7 @@ RusherAI（<https://rusherai.com>）的 magpie 反代插件：把站点的免费
 | 前端 | Vite + React SPA；`/assets/index-*.js` 主包 + 懒加载 `ChatWorkspace/Dashboard/AuthPage` |
 | 认证 | Firebase Auth，项目 `aichat-1a829`（邮箱密码 + Google）。Web API key 直接写在前端 bundle 里（公开值） |
 | 账号数据 | Firestore `users/{uid}`：`weeklyTokens=50000000`、`used`、`bonusTokens`、`referralCount`、`totalUsed`、`periodStart`、`referralCode`、`referredBy` |
-| 聊天 | **只有一个端点**：`POST https://allaitools-generate.freemodels.workers.dev/api/chat`，body `{messages, modelId, thinking, deepSearch, stream}`，**不需要任何凭据** |
+| 聊天 | **只有一个端点**：`POST https://allaitools-generate.freemodels.workers.dev/api/chat`，body `{messages, modelId, thinking, deepSearch, stream}`，**不需要任何凭据**；但 **`Origin` 头是硬门槛**（实测：不带 → `403 Forbidden: origin not allowed`，用 `https://rusherai.com` → 200/404 正常分支） |
 | 响应 | `stream:true` → SSE `data: {"choices":[{"delta":{"content":"…"}}]}`；`stream:false` → `{"content":"…"}` |
 | 额度 | 50,000,000 tokens / 7 天窗口；**刷新判定完全在客户端**（`now - periodStart >= 604800000` → `used=0`）。服务端没有额度接口 |
 | 活动 | 邀请码 `RUSH` + 6 位（字母表 `ABCDEFGHJKLMNPQRSTUVWXYZ23456789`）；被邀请人兑换后，邀请人 `bonusTokens += 5,000,000`、`referralCount += 1`，并写 `referrals/{newUid}` |
@@ -106,6 +106,8 @@ OpenAI 兼容：`/v1/chat/completions`（流式/非流式）、`/v1/models`。�
 - **上下文/输出上限**：站点没公布，插件按 128k/32k 保守声明（`src/provider.mjs` 的 `CTX/OUT`），不是厂商数据。
 - **免费池的可用性**：`gpt-6-astra` 时通时不通，其余八个常驻 404；这是上游按请求路由的行为，插件不做「隐藏不可用模型」的抖动目录。要用 `rusherai_models` 现场测。
 - **规则会变**：上表的 403/200 是 2026-12-11 的实测快照。站点一改规则，`rusherai_referral` 的 `ledger` 字段会显示 `failed: 403 …`，不会假装成功。
+- **延迟**：免费池排队时，连「这个模型不可用」的 404 都要 **43–52 s** 才回。`magpie provider test` 的默认预算约 23 s，会显示 `no answer in 23s`；用 `rusherai_models`（单次 90 s 宽限、3 路并发）看真实结果。
+- **此刻的实测状态（2026-12-11 16:40 SGT）**：九个模型全部 `404 unavailable for free`，即上游免费池当前关闭；插件照实把上游原文回给宿主（`model_unavailable`），不降级、不重试刷量。
 
 ## 七、开发
 

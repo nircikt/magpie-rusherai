@@ -74,14 +74,16 @@ async function sessionOf(ctx) {
 
 // ---- chat availability --------------------------------------------------------------------
 
-export async function pingModel(model, { fetchImpl = fetch, signal } = {}) {
+export async function pingModel(model, { fetchImpl = fetch, signal, timeoutMs = 90_000 } = {}) {
   const started = Date.now()
+  const abort = AbortSignal.timeout(timeoutMs)
+  const combined = signal ? AbortSignal.any([signal, abort]) : abort
   try {
     const res = await fetchImpl(CHAT_ENDPOINT, {
       method: "POST",
       headers: { "content-type": "application/json", origin: SITE_ORIGIN, "user-agent": USER_AGENT },
       body: JSON.stringify({ messages: [{ role: "user", content: "ping" }], modelId: model, stream: false }),
-      signal,
+      signal: combined,
     })
     const text = await res.text().catch(() => "")
     let payload = {}
@@ -99,6 +101,21 @@ export async function pingModel(model, { fetchImpl = fetch, signal } = {}) {
   }
 }
 
+// The free pool answers a refusal only after ~50 s of queueing, so probes run a few at a
+// time with a generous per-request deadline instead of failing fast and reporting nothing.
+async function mapLimit(items, limit, fn) {
+  const out = new Array(items.length)
+  let cursor = 0
+  const workers = Array.from({ length: Math.min(limit, items.length) }, async () => {
+    while (cursor < items.length) {
+      const index = cursor++
+      out[index] = await fn(items[index], index)
+    }
+  })
+  await Promise.all(workers)
+  return out
+}
+
 export async function statusInfo(ctx = {}) {
   const fetchImpl = ctx.fetchImpl ?? fetch
   const account = loadAccount({ directory: ctx.directory ?? "" })
@@ -109,7 +126,7 @@ export async function statusInfo(ctx = {}) {
   } catch (error) {
     health = { status: 0, error: String(error?.message ?? error) }
   }
-  const probes = await Promise.all(["gpt-6-astra", "claude-opus-5.5", "kimi-k3"].map((m) => pingModel(m, { fetchImpl, signal: ctx.signal })))
+  const probes = await mapLimit(["gpt-6-astra", "claude-opus-5.5", "kimi-k3"], 3, (m) => pingModel(m, { fetchImpl, signal: ctx.signal }))
   return {
     site: SITE_ORIGIN,
     worker: WORKER_ORIGIN,
@@ -125,8 +142,7 @@ export async function statusInfo(ctx = {}) {
 export async function modelsInfo({ models, ...ctx } = {}) {
   const fetchImpl = ctx.fetchImpl ?? fetch
   const list = Array.isArray(models) && models.length ? models.filter(isKnownModel) : MODEL_IDS
-  const out = []
-  for (const m of list) out.push(await pingModel(m, { fetchImpl, signal: ctx.signal }))
+  const out = await mapLimit(list, 3, (m) => pingModel(m, { fetchImpl, signal: ctx.signal }))
   return { checkedAt: new Date().toISOString(), total: out.length, ok: out.filter((r) => r.ok).length, results: out }
 }
 

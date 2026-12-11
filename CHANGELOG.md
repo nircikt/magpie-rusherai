@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.1.1 — 2026-12-11
+
+- 邀请链路按实测 Firestore 规则重做：被邀请人只写自己的 `referredBy` + `referrals/{自己uid}` 流水；新增 `action=claim` 让邀请人从**自己的**文档领 5,000,000/人（`claimedRefs` 防重复）。不再尝试写他人 `bonusTokens`（实测 403）。
+- 探针按上游真实延迟标定：单次宽限 90 s（免费池连 404 都要 43–52 s），`rusherai_models` 3 路并发。
+- 记录关键门槛：worker 要求 `Origin: https://rusherai.com`，否则 `403 Forbidden: origin not allowed`。
+
 ## 0.1.0 — 2026-12-11
 
 首个版本，逆向自 rusherai.com 线上前端（2026-12-11 抓取）。
