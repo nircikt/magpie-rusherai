@@ -8,15 +8,19 @@
 // before handing it over is what lets a 200-with-error-envelope be reported as an error
 // instead of being swallowed as assistant text (the A1 disaster in the skill notes).
 //
-// Retry policy: only when the attempt produced NO usable bytes and the status is 5xx.
-// A POST that already streamed tokens is never replayed (double work, duplicate answers).
+// Retry policy (measured, not guessed): the free pool routes stochastically — the same request
+// answers 404 "unavailable for free" ~97% of the time and 200 ~3%, with a 200 sometimes in 4 s
+// and a 404 only after 14-61 s. So one request in flight is a wasted turn: `raceUpstream` fires
+// a small identical batch and keeps the first 200, aborting the rest. Nothing is replayed after
+// bytes reached the client (that would duplicate an answer), and no answer is ever invented.
 import { asApiError, errorResponseOf, ApiError } from "./errors.mjs"
 import { CHAT_ENDPOINT, DEFAULT_MODEL, isKnownModel, SITE_ORIGIN, WORKER_ORIGIN } from "./provider.mjs"
 
-const TTFB_TIMEOUT_MS = 60_000     // free pool can queue a long time before the first byte
+const TTFB_TIMEOUT_MS = 90_000     // a 200 has been measured at 61 s; never judge before 90 s
 const IDLE_TIMEOUT_MS = 120_000    // max gap between two real data frames
 const RETRY_DELAY_MS = 600
-const MAX_ATTEMPTS = 2
+const RACE_WIDTH = 3               // identical requests per round
+const RACE_ROUNDS = 2              // rounds before reporting the refusal
 
 export const USER_AGENT =
   "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/158.0.0.0 Safari/537.36"
@@ -118,6 +122,61 @@ function completionChunk(model, delta) {
 
 // ---- upstream call ------------------------------------------------------------------------
 
+// One round of identical requests; the first 200 wins and every loser is aborted (its body is
+// either cancelled or drained, so no socket is left hanging). Failure returns the most
+// informative status instead of the first one, so a mixed batch reports the real reason.
+async function raceUpstream({ fetchImpl, upstreamBody, signal, extraHeaders, width = RACE_WIDTH }) {
+  const controllers = []
+  const unlinks = []
+  let winner = null
+  let winnerCtrl = null
+
+  const open = () => {
+    const ac = new AbortController()
+    const onAbort = () => ac.abort(signal?.reason)
+    if (signal?.aborted) ac.abort(signal.reason)
+    else signal?.addEventListener("abort", onAbort, { once: true })
+    unlinks.push(() => signal?.removeEventListener("abort", onAbort))
+    controllers.push(ac)
+    return ac
+  }
+
+  const attempt = async () => {
+    const ac = open()
+    try {
+      const res = await callUpstream({ fetchImpl, upstreamBody, signal: ac.signal, extraHeaders })
+      if (res.ok) {
+        if (!winner) {
+          winner = res
+          winnerCtrl = ac
+          for (const other of controllers) if (other !== ac) other.abort(new Error("another attempt answered first"))
+          return null
+        }
+        await res.body?.cancel().catch(() => {})
+        return null
+      }
+      const text = await res.text().catch(() => "")
+      return { status: res.status, text }
+    } catch (error) {
+      return { status: 0, error }
+    }
+  }
+
+  let results
+  try {
+    results = await Promise.all(Array.from({ length: Math.max(1, width) }, attempt))
+  } finally {
+    for (const unlink of unlinks) unlink()
+  }
+  if (winner) return { res: winner, ctrl: winnerCtrl }
+
+  const failures = results.filter(Boolean)
+  const withStatus = failures.filter((f) => f.status)
+  const chosen = withStatus.find((f) => f.status !== 404) ?? withStatus[0]
+  if (chosen) return { status: chosen.status, text: chosen.text }
+  throw failures[0]?.error ?? new Error("upstream unreachable")
+}
+
 async function callUpstream({ fetchImpl, upstreamBody, signal, extraHeaders }) {
   const outer = signal
   const ctrl = new AbortController()
@@ -199,24 +258,32 @@ export function createRelay({ fetchImpl, options = {} }) {
       systemPrefix: typeof options.systemPrefix === "string" ? options.systemPrefix : "",
     })
 
+    const raceWidth = Math.min(4, Math.max(1, Number(options.race) || RACE_WIDTH))
+    const raceRounds = Math.min(3, Math.max(1, Number(options.rounds) || RACE_ROUNDS))
     let res
     let lastError
-    for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
+    for (let round = 1; round <= raceRounds; round++) {
+      let raced
       try {
-        res = await callUpstream({ fetchImpl, upstreamBody, signal: init?.signal })
+        raced = await raceUpstream({ fetchImpl, upstreamBody, signal: init?.signal, width: raceWidth })
       } catch (error) {
         lastError = error
-        if (init?.signal?.aborted || attempt === MAX_ATTEMPTS) throw error
+        if (init?.signal?.aborted || round === raceRounds) throw error
         await new Promise((r) => setTimeout(r, RETRY_DELAY_MS))
         continue
       }
-      if (res.ok) break
-      const text = await res.text().catch(() => "")
+      if (raced.res) { res = raced.res; break }
       let payload
-      try { payload = JSON.parse(text) } catch { payload = { error: text } }
-      const apiError = asApiError(res.status, payload)
-      // 5xx only, and only when nothing was generated — a retry cannot invent a missing model.
-      if (res.status >= 500 && attempt < MAX_ATTEMPTS) { lastError = apiError; await new Promise((r) => setTimeout(r, RETRY_DELAY_MS)); continue }
+      try { payload = JSON.parse(raced.text) } catch { payload = { error: raced.text } }
+      const apiError = asApiError(raced.status, payload)
+      lastError = apiError
+      // 404 is the pool's stochastic "not this time" (and 5xx a transient), so another round is
+      // the same thing the site does when the user presses send again — never a fabricated answer.
+      const retriable = raced.status >= 500 || raced.status === 404
+      if (retriable && round < raceRounds && !init?.signal?.aborted) {
+        await new Promise((r) => setTimeout(r, RETRY_DELAY_MS))
+        continue
+      }
       return errorResponseOf(apiError)
     }
     if (!res) return errorResponseOf(lastError instanceof ApiError ? lastError : new ApiError(502, "upstream_error", String(lastError?.message ?? "上游无响应")))

@@ -9,15 +9,17 @@ function fakeFetch(plan) {
   const fn = async (url, init) => {
     calls.push({ url, init, body: init?.body ? JSON.parse(init.body) : null })
     const step = plan[Math.min(calls.length - 1, plan.length - 1)]
+    // Each call gets its own Response: the relay fires several identical requests per round,
+    // and a shared (or cloned) body punts backpressure across the batch and deadlocks.
     return typeof step === "function" ? step({ url, init, calls }) : step
   }
   fn.calls = calls
   return fn
 }
 
-const jsonRes = (obj, status = 200) =>
+const jsonRes = (obj, status = 200) => () =>
   new Response(JSON.stringify(obj), { status, headers: { "content-type": "application/json" } })
-const sseRes = (body) => new Response(body, { status: 200, headers: { "content-type": "text/event-stream" } })
+const sseRes = (body) => () => new Response(body, { status: 200, headers: { "content-type": "text/event-stream" } })
 
 const chatInit = (payload) => ({ method: "POST", body: JSON.stringify(payload) })
 
@@ -93,12 +95,33 @@ test("429 keeps retry-after so the host can fail over", async () => {
   assert.equal(res.headers.get("retry-after"), "2")
 })
 
-test("5xx is retried exactly once and surfaces as 502", async () => {
-  const fetchImpl = fakeFetch([jsonRes({ error: "boom" }, 503), jsonRes({ error: "boom" }, 503)])
+test("5xx burns both race rounds (3 identical requests each) and surfaces the 502", async () => {
+  const fetchImpl = fakeFetch([jsonRes({ error: "boom" }, 503)])
   const relay = createRelay({ fetchImpl })
   const res = await relay("https://x/v1/chat/completions", chatInit({ model: "sol", messages: [{ role: "user", content: "hi" }] }))
-  assert.equal(fetchImpl.calls.length, 2)
+  assert.equal(fetchImpl.calls.length, 6)
   assert.equal(res.status, 502)
+})
+
+test("a 404 on some requests and a 200 on another is a success, not a refusal", async () => {
+  // The pool answers 404 ~97% of the time; one 200 inside the batch is all it takes.
+  const fetchImpl = fakeFetch([
+    jsonRes({ error: "This model is unavailable for free. The paid version is available now - use this slug instead: foo/bar" }, 404),
+    jsonRes({ error: "This model is unavailable for free. The paid version is available now - use this slug instead: foo/bar" }, 404),
+    jsonRes({ content: "made it" }),
+  ])
+  const relay = createRelay({ fetchImpl })
+  const res = await relay("https://x/v1/chat/completions", chatInit({ model: "gpt-6-astra", messages: [{ role: "user", content: "hi" }], stream: false }))
+  assert.equal(res.status, 200)
+  assert.equal((await res.json()).choices[0].message.content, "made it")
+})
+
+test("a wrong Origin is never the plugin's problem: the upstream 403 is surfaced", async () => {
+  const fetchImpl = fakeFetch([jsonRes({ error: "Forbidden: origin not allowed" }, 403)])
+  const relay = createRelay({ fetchImpl })
+  const res = await relay("https://x/v1/chat/completions", chatInit({ model: "sol", messages: [{ role: "user", content: "hi" }] }))
+  assert.equal(res.status, 403)
+  assert.equal(fetchImpl.calls[0].init.headers.origin, "https://rusherai.com")
 })
 
 test("an error envelope inside a 200 SSE stream is reported, not swallowed", async () => {

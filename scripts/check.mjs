@@ -70,14 +70,14 @@ try {
 
   // ---------- 3.5 runtime behaviour ----------
   const { createRelay } = await import(new URL("relay.mjs", new URL("src/", entryUrl)))
-  const json = (obj, status = 200) => new Response(JSON.stringify(obj), { status, headers: { "content-type": "application/json" } })
+  const json = (obj, status = 200) => () => new Response(JSON.stringify(obj), { status, headers: { "content-type": "application/json" } })
   const mk = (impl) => createRelay({ fetchImpl: impl })
 
-  const r1 = await mk(async () => json({ content: "pong" }))("https://x/v1/chat/completions", { method: "POST", body: JSON.stringify({ model: "gpt-6-astra", messages: [{ role: "user", content: "hi" }], stream: false }) })
+  const r1 = await mk(async () => json({ content: "pong" })())("https://x/v1/chat/completions", { method: "POST", body: JSON.stringify({ model: "gpt-6-astra", messages: [{ role: "user", content: "hi" }], stream: false }) })
   const j1 = await r1.json()
   check(r1.status === 200 && j1.choices?.[0]?.message?.content === "pong", "非流式上游 JSON 被包成 OpenAI completion")
 
-  const r2 = await mk(async () => json({ error: "This model is unavailable for free. use this slug instead: a/b" }, 404))("https://x/v1/chat/completions", { method: "POST", body: JSON.stringify({ model: "claude-opus-5.5", messages: [{ role: "user", content: "hi" }] }) })
+  const r2 = await mk(async () => json({ error: "This model is unavailable for free. use this slug instead: a/b" }, 404)())("https://x/v1/chat/completions", { method: "POST", body: JSON.stringify({ model: "claude-opus-5.5", messages: [{ role: "user", content: "hi" }] }) })
   const j2 = await r2.json()
   check(r2.status === 404 && j2.error?.code === "model_unavailable", `模型级 404 归一为 model_unavailable（实际 ${r2.status}/${j2.error?.code}）`)
 
@@ -87,10 +87,17 @@ try {
   check(t3.includes("\"content\":\"a\"") && t3.trimEnd().endsWith("data: [DONE]"), "上游 SSE 被重建成 OpenAI 流并以 [DONE] 收尾")
 
   let calls = 0
-  const r4 = await mk(async () => { calls++; return json({ error: "boom" }, 503) })("https://x/v1/chat/completions", { method: "POST", body: JSON.stringify({ model: "sol", messages: [{ role: "user", content: "hi" }] }) })
-  check(r4.status === 502 && calls === 2, `5xx 只重试一次且收敛为 502（实际 status=${r4.status}, calls=${calls}）`)
+  const r4 = await mk(async () => { calls++; return json({ error: "boom" }, 503)() })("https://x/v1/chat/completions", { method: "POST", body: JSON.stringify({ model: "sol", messages: [{ role: "user", content: "hi" }] }) })
+  check(r4.status === 502 && calls === 6, `5xx 耗尽两轮竞速（3×2）后收敛为 502（实际 status=${r4.status}, calls=${calls}）`)
 
-  const r5 = await mk(async () => json({ error: "rate_limit exceeded" }, 429))("https://x/v1/chat/completions", { method: "POST", body: JSON.stringify({ model: "sol", messages: [{ role: "user", content: "hi" }] }) })
+  let n = 0
+  const r4b = await mk(async () => {
+    n++
+    return n < 3 ? json({ error: "This model is unavailable for free. use this slug instead: a/b" }, 404)() : json({ content: "survived" })()
+  })("https://x/v1/chat/completions", { method: "POST", body: JSON.stringify({ model: "gpt-6-astra", messages: [{ role: "user", content: "hi" }], stream: false }) })
+  check(r4b.status === 200 && (await r4b.json()).choices?.[0]?.message?.content === "survived", "同批里只要有一个 200 就算成功（免费池随机路由）")
+
+  const r5 = await mk(async () => json({ error: "rate_limit exceeded" }, 429)())("https://x/v1/chat/completions", { method: "POST", body: JSON.stringify({ model: "sol", messages: [{ role: "user", content: "hi" }] }) })
   check(r5.status === 429 && r5.headers.get("retry-after") === "2", "429 带 retry-after")
 
   for (const name of ["rusherai_status", "rusherai_models", "rusherai_checkin", "rusherai_balance", "rusherai_referral"]) {

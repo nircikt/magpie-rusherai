@@ -21,9 +21,25 @@ RusherAI（<https://rusherai.com>）的 magpie 反代插件：把站点的免费
 | 响应 | `stream:true` → SSE `data: {"choices":[{"delta":{"content":"…"}}]}`；`stream:false` → `{"content":"…"}` |
 | 额度 | 50,000,000 tokens / 7 天窗口；**刷新判定完全在客户端**（`now - periodStart >= 604800000` → `used=0`）。服务端没有额度接口 |
 | 活动 | 邀请码 `RUSH` + 6 位（字母表 `ABCDEFGHJKLMNPQRSTUVWXYZ23456789`）；被邀请人兑换后，邀请人 `bonusTokens += 5,000,000`、`referralCount += 1`，并写 `referrals/{newUid}` |
-| 限额 | 上游 `maxConcurrency` 保守取 1；免费池对部分模型直接回 `404 This model is unavailable for free…` |
+| 限额 | `maxConcurrency` 取 1（同一时刻只服务一个宿主请求）；单个请求内部默认 3 并发竞速、2 轮（见下节）。免费池对部分模型/部分时刻直接回 `404 This model is unavailable for free…` |
 
 没有发现：每日签到接口、充值接口、图片/文件上传、工具调用（function calling）。所以插件**不声明** `toolcall`，也不假装有每日签到。
+
+### 免费池是随机路由，不是开关（实测 136 次）
+
+| 观测 | 数据 |
+|---|---|
+| 命中率 | 同一请求 200 ≈ **3%**（gpt-6-astra 稳定矩阵 1/20；8 个模型并发 0/24） |
+| 200 的延迟 | 4.19 s / 37.29 s / 47.75 s —— **命中反而常常更快** |
+| 404 的延迟 | p50 **46.1 s**，min 14.5 s，max 61.1 s（所以超时必须 ≥90 s，否则把 404 误判成超时） |
+| 404 原文 | `This model is unavailable for free. The paid version is available now - use this slug instead: …`（未知 modelId 也是这句，上游不校验 id） |
+| 配额 | 30 次同秒并发 + 24 次并发流式：0×429、0×403、无 `Retry-After` —— 不是按分钟/IP 计数 |
+| 参数 | `thinking` / `deepSearch` / `stream` / UA **都不提升成功率**（各 0/9） |
+| Origin | 只认逐字符 `https://rusherai.com`；`http://`、`www.`、尾斜杠、大小写、`null`、缺失全部 403（0.4–0.9 s）。`Referer` 任意值都放行 |
+| 错误面 | 空 body/坏 JSON → 400 `Invalid JSON body`；缺 `messages` → 400 `messages is required`；`OPTIONS` → 204；`GET` → 404 |
+
+所以插件的策略是**同一请求小批量竞速**（默认 3 并发 × 2 轮 = 最多 6 次上游调用，第一个 200 胜出、其余 abort），把 3% 抬到约 **17%**；全部落空才如实回 404。这不是伪造：站点自己的用户就是「再点一次发送」。首字节宽限 90 s，流中断阈值 120 s。
+可用 `{ "race": 1-4, "rounds": 1-3 }` 调低（省上游）或调高（提命中）。
 
 ## 二、安装
 
