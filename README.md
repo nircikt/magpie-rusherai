@@ -145,18 +145,21 @@ src/tools.mjs        体检、模型矩阵、签到、余额、邀请
 src/firebase-key.mjs 站点公开的 Firebase Web API key（唯一持有处）
 ```
 
-## 八、验收记录（2026-12-11 16:52 SGT，本机实测）
+## 八、验收记录（2026-12-11 17:22 SGT，本机实测，0.2.2）
 
 | 步骤 | 命令 | 结果 |
 |---|---|---|
-| 安装 | `magpie plugin add github:nircikt/magpie-rusherai` | `github:nircikt/magpie-rusherai (magpie-rusherai 0.1.5)  on` |
+| 安装 | `magpie plugin add github:nircikt/magpie-rusherai` | `github:nircikt/magpie-rusherai (magpie-rusherai 0.2.2)  on` |
 | 登录 | `magpie plugin login rusherai` → 选 1 | `✓ signed in to RusherAI · its models are rusherai/<model>` |
 | 目录 | `magpie models` | 9 条 `rusherai/*`（含 `low/medium/high/xhigh/max` 档位） |
-| 反代链路 | `POST http://127.0.0.1:3425/v1/chat/completions`，`model=rusherai/gpt-6-astra` | 43.3 s 后 `404 {"code":"model_unavailable","message":"RusherAI: This model is unavailable for free. …"}`——链路通，错误如实透传 |
+| 反代链路（非流式） | `POST http://127.0.0.1:3425/v1/chat/completions`，`model=rusherai/claude-opus-5.5`，60 s 窗口 | **48.0 s** 返回真实 `404 model_unavailable`（上游原文透传）——先于宿主 60 s 放弃 |
+| 反代链路（流式） | 同上 `stream:true` | **49.1 s** 收到带真实拒绝文案的错误帧（宿主把 404 包成 SSE 错误帧属网关行为） |
+| 测速修复对照 | 0.2.1：GUI `no answer in 1m0s`（回合 88–97 s > 宿主 60 s） | 0.2.2：≤50 s 硬预算，真实判定必达 |
+| CLI 测速 | `magpie provider test rusherai` | `no answer in 22s`——CLI 窗口 22 s 短于上游最短 404（14.5 s）+ 排队，属上游延迟极限，GUI 60 s 窗口已覆盖 |
 | 体检工具 | `magpie tool magpie-rusherai_rusherai_status` | 0.8 s 返回健康 200 + 目录 + 登录状态 |
 | 探针工具 | `magpie tool magpie-rusherai_rusherai_models` | 48.9 s 拿到真实 404（上游本身就要 48.9 s） |
 | 账号工具 | `…_rusherai_balance` / `_checkin` / `_referral`（匿名态） | 明确提示「当前是匿名通道（聊天可用，但没有账号）…」 |
-| 单元测试 | `node --test tests/*.test.mjs` | **34/34 通过** |
-| 交付自检 | `node scripts/check.mjs` | **230 项全部通过** |
+| 单元测试 | `node --test tests/*.test.mjs` | **39/39 通过** |
+| 交付自检 | `node scripts/check.mjs` | **231 项全部通过** |
 
 MIT.
