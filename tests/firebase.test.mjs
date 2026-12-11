@@ -26,7 +26,11 @@ function fakeFirestore({ profile, codeDoc = null, fail = null } = {}) {
       return new Response(JSON.stringify({ id_token: "ID-TOKEN", refresh_token: "REFRESH-TOKEN-VALUE", user_id: UID, expires_in: "3600" }), { status: 200, headers: { "content-type": "application/json" } })
     }
     if (url.includes(":commit")) return new Response(JSON.stringify({ commitTime: "2026-12-11T00:00:00Z" }), { status: 200 })
-    if (url.includes(":runQuery")) return new Response(JSON.stringify({ document: { fields: toFirestore({ referrerUid: UID, newUserName: "Bob", createdAt: Date.now() }) } }) + "\n", { status: 200 })
+    if (url.includes(":runQuery")) return new Response(JSON.stringify({ document: { fields: toFirestore({ referrerUid: UID, newUserUid: UID, newUserName: "Bob", createdAt: Date.now() }) } }) + "\n", { status: 200 })
+    if (url.includes("referrals/")) {
+      if (method === "PATCH") return new Response(JSON.stringify({ fields: toFirestore({ ok: true }) }), { status: 200 })
+      return new Response("{}", { status: 404 })
+    }
     if (url.includes("referralCodes/")) {
       if (method === "PATCH") return new Response(JSON.stringify({ fields: toFirestore({ ok: true }) }), { status: 200 })
       if (!codeDoc) return new Response("{}", { status: 404 })
@@ -120,18 +124,42 @@ test("referral with no code returns the share info and writes nothing", async ()
   rmSync(dir, { recursive: true, force: true })
 })
 
-test("referral redeem patches own doc and commits an increment for the inviter", async () => {
+test("referral redeem binds the invite relation and writes the create-only ledger row", async () => {
   const dir = accountDir()
   const fetchImpl = fakeFirestore({ profile: baseProfile(), codeDoc: { uid: "inviter-1", displayName: "Alice", photoURL: "" } })
   const result = await referralInfo({ code: "rushxyz789", directory: dir, fetchImpl })
   assert.equal(result.action, "redeemed")
   assert.equal(result.code, "RUSHXYZ789")
-  const commitCall = fetchImpl.calls.find((c) => c.url.includes(":commit"))
-  assert.ok(commitCall)
-  const body = JSON.parse(commitCall.body)
-  const increment = body.writes.find((w) => w.transform)
-  assert.equal(increment.transform.fieldTransforms[0].fieldPath, "bonusTokens")
-  assert.equal(increment.transform.fieldTransforms[0].increment.integerValue, "5000000")
+  assert.equal(result.ledger, "written")
+  const patched = fetchImpl.calls.filter((c) => c.method === "PATCH").map((c) => c.url)
+  assert.ok(patched.some((u) => u.includes(`users/${UID}`) && u.includes("updateMask.fieldPaths=referredBy")))
+  assert.ok(patched.some((u) => u.includes(`referrals/${UID}`)))
+  // never writes another user's document: rules answer 403 there
+  assert.equal(patched.some((u) => u.includes("users/inviter-1")), false)
+  rmSync(dir, { recursive: true, force: true })
+})
+
+test("referral claim credits the inviter from their own document only", async () => {
+  const dir = accountDir()
+  const fetchImpl = fakeFirestore({ profile: baseProfile({ referralCount: 0, bonusTokens: 0 }) })
+  const result = await referralInfo({ action: "claim", directory: dir, fetchImpl })
+  assert.equal(result.action, "claim")
+  assert.equal(result.claimed, 1)
+  assert.equal(result.bonus, 5_000_000)
+  assert.equal(result.profile.bonusTokens, 5_000_000)
+  const patch = fetchImpl.calls.find((c) => c.method === "PATCH" && c.url.includes(`users/${UID}`))
+  const body = JSON.parse(patch.body)
+  assert.equal(body.fields.bonusTokens.integerValue, "5000000")
+  assert.ok(body.fields.claimedRefs.arrayValue.values.length === 1)
+  rmSync(dir, { recursive: true, force: true })
+})
+
+test("referral claim is idempotent once the invitee is recorded as claimed", async () => {
+  const dir = accountDir()
+  const fetchImpl = fakeFirestore({ profile: baseProfile({ claimedRefs: [UID] }) })
+  const result = await referralInfo({ action: "claim", directory: dir, fetchImpl })
+  assert.equal(result.claimed, 0)
+  assert.equal(fetchImpl.calls.some((c) => c.method === "PATCH"), false)
   rmSync(dir, { recursive: true, force: true })
 })
 

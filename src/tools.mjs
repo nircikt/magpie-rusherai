@@ -11,7 +11,7 @@ import path from "node:path"
 import os from "node:os"
 import {
   WEEK_MS, WEEKLY_TOKENS, REFERRAL_BONUS,
-  authRefresh, commit, getDoc, idTokenFrom, initialProfile, makeReferralCode,
+  authRefresh, getDoc, idTokenFrom, initialProfile, makeReferralCode,
   patchDoc, refreshSession, runQuery, summarizeProfile, toFirestore,
 } from "./firebase.mjs"
 import { CHAT_ENDPOINT, MODEL_IDS, SITE_ORIGIN, WORKER_ORIGIN, isKnownModel } from "./provider.mjs"
@@ -194,22 +194,72 @@ export async function balanceInfo(ctx = {}) {
 
 // ---- referral activity ---------------------------------------------------------------------
 
-export async function referralInfo({ code = "", ...ctx } = {}) {
+// Measured rules (see README "邀请活动的真实边界"): a client may only write its own
+// users/{uid}; writing users/{inviterUid} (even just bonusTokens) is rejected 403, so the
+// invitee cannot credit the inviter. `referrals/{id}` is create-only and its id must equal
+// the caller's uid. What stays possible, and what the site intends, is: the inviter claims
+// one bonus per recorded invitee from their own document. `claim` does exactly that.
+async function pendingInvites({ uid, idToken, profile, fetchImpl }) {
+  let rows = []
+  try {
+    rows = await runQuery({ collection: "referrals", field: "referrerUid", value: uid, idToken, limit: 100, fetchImpl })
+  } catch { rows = [] }
+  const claimed = new Set(Array.isArray(profile?.claimedRefs) ? profile.claimedRefs : [])
+  const fresh = rows.filter((r) => r.newUserUid && !claimed.has(r.newUserUid))
+  return { rows, fresh, claimed }
+}
+
+export async function referralInfo({ code = "", action = "", ...ctx } = {}) {
   const fetchImpl = ctx.fetchImpl ?? fetch
   const { idToken, uid, email } = await sessionOf(ctx)
   const { profile } = await ensureProfile({ idToken, uid, email, fetchImpl })
   const summary = summarizeProfile(profile)
   const wanted = String(code ?? "").trim().toUpperCase().replace(/[^A-Z0-9]/g, "")
+  const mode = String(action ?? "").trim().toLowerCase() || (wanted ? "redeem" : "info")
 
-  if (!wanted) {
+  if (mode === "claim") {
+    const { rows, fresh, claimed } = await pendingInvites({ uid, idToken, profile, fetchImpl })
+    if (!fresh.length) {
+      return {
+        action: "claim",
+        claimed: 0,
+        pending: rows.length,
+        message: rows.length
+          ? `没有新的待领邀请（${rows.length} 条流水都已领过）`
+          : "名下还没有邀请流水：把你的邀请码发给别人，对方兑换后就能领",
+        profile: summary,
+      }
+    }
+    const bonus = fresh.length * REFERRAL_BONUS
+    const fields = {
+      bonusTokens: summary.bonusTokens + bonus,
+      referralCount: summary.referralCount + fresh.length,
+      claimedRefs: [...claimed, ...fresh.map((f) => f.newUserUid)],
+      updatedAt: Date.now(),
+    }
+    await patchDoc({ path: `users/${uid}`, fields, idToken, fetchImpl })
+    return {
+      action: "claim",
+      claimed: fresh.length,
+      bonus,
+      claimable: fresh.map((f) => ({ uid: f.newUserUid, name: f.newUserName ?? "", at: f.createdAt ?? 0 })),
+      profile: summarizeProfile({ ...profile, ...fields }),
+      note: `邀请人自领：每个有效邀请 +${REFERRAL_BONUS.toLocaleString("en-US")} tokens（写回自己的 bonusTokens）`,
+    }
+  }
+
+  if (mode === "info") {
+    const { rows, fresh } = await pendingInvites({ uid, idToken, profile, fetchImpl })
     return {
       action: "info",
       ownCode: summary.referralCode,
       shareUrl: summary.referralCode ? `${SITE_ORIGIN}/?ref=${summary.referralCode}` : null,
       bonusTokens: summary.bonusTokens,
       referralCount: summary.referralCount,
-      rule: `每接受一个邀请：邀请人 +${REFERRAL_BONUS.toLocaleString("en-US")} tokens，无上限`,
-      usage: "要兑换别人的邀请码：再带参数 code=RUSHXXXXXX 调用一次",
+      invitees: rows.length,
+      pendingClaim: fresh.length,
+      rule: `每个有效邀请 +${REFERRAL_BONUS.toLocaleString("en-US")} tokens（邀请人自领：action=claim）`,
+      usage: "兑换别人的邀请码：code=RUSHXXXXXX；领自己的邀请奖励：action=claim",
     }
   }
 
@@ -235,30 +285,30 @@ export async function referralInfo({ code = "", ...ctx } = {}) {
 
   const now = Date.now()
   await patchDoc({ path: `users/${uid}`, fields: { referredBy: wanted, referredByUid: target.uid, updatedAt: now }, idToken, fetchImpl })
-  // Two writes in one commit: credit the referrer (increment) + record the invite.
-  const commitResult = await commit({
-    idToken,
-    fetchImpl,
-    writes: [
-      { update: `users/${target.uid}`, transform: [{ field: "bonusTokens", increment: REFERRAL_BONUS }, { field: "referralCount", increment: 1 }] },
-      {
-        update: `referrals/${uid}`,
-        fields: {
-          referrerUid: target.uid, referrerCode: wanted, referrerName: target.displayName ?? "RusherAI member",
-          referrerPhotoURL: target.photoURL ?? "", newUserUid: uid, newUserName: summary.displayName ?? "",
-          newUserPhotoURL: "", createdAt: now,
-        },
+  // The invite ledger row is create-only and keyed by the caller's uid; this is the row the
+  // inviter later claims from.
+  let ledger = "written"
+  try {
+    await patchDoc({
+      path: `referrals/${uid}`,
+      idToken, fetchImpl,
+      fields: {
+        referrerUid: target.uid, referrerCode: wanted, referrerName: target.displayName ?? "RusherAI member",
+        referrerPhotoURL: target.photoURL ?? "", newUserUid: uid, newUserName: summary.displayName ?? "",
+        newUserPhotoURL: "", createdAt: now,
       },
-    ],
-  })
+    })
+  } catch (error) {
+    ledger = `failed: ${error?.status ?? ""} ${error?.message ?? error}`.trim()
+  }
   return {
     action: "redeemed",
     code: wanted,
-    creditedTo: target.displayName || target.uid,
+    inviter: { uid: target.uid, name: target.displayName ?? "" },
     bonus: REFERRAL_BONUS,
     profile: summarizeProfile({ ...profile, referredBy: wanted, referredByUid: target.uid }),
-    commitStatus: commitResult?.commitTime ? "ok" : "unknown",
-    note: "奖励记在邀请人名下（站点客户端同款逻辑）",
+    ledger,
+    note: `已绑定邀请关系；奖励 ${REFERRAL_BONUS.toLocaleString("en-US")} tokens 记在邀请人名下，由对方用 action=claim 自领（Firestore 规则不允许第三方写他人 bonusTokens，实测 403）`,
   }
 }
 

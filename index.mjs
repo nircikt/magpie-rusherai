@@ -280,14 +280,17 @@ export const RusherAIPlugin = async (ctx = {}, options = {}) => {
         },
       },
       rusherai_referral: {
-        description: "RusherAI 邀请活动：不带参数返回自己的邀请码/分享链接/累计奖励；带 code=RUSHXXXXXX 则把当前账号绑定到该邀请码（站点规则：邀请人 +5,000,000 tokens）。",
+        description: "RusherAI 邀请活动：不带参数返回自己的邀请码/分享链接/待领奖励；action=claim 领取自己名下每个有效邀请的 5,000,000 tokens；code=RUSHXXXXXX 把当前账号绑定到该邀请码（奖励由邀请人自领）。",
         args: {
           type: "object",
-          properties: { code: { type: "string", description: "要兑换的邀请码，形如 RUSHXXXXXX；留空只看自己的" } },
+          properties: {
+            action: { type: "string", enum: ["info", "claim", "redeem"], description: "info 查状态 / claim 领自己名下的邀请奖励 / redeem 兑换别人的码" },
+            code: { type: "string", description: "要兑换的邀请码，形如 RUSHXXXXXX" },
+          },
           additionalProperties: false,
         },
         async execute(args = {}, ctx = {}) {
-          return JSON.stringify(await referralInfo({ code: args.code ?? "", ...toolCtx(), signal: ctx.abort }))
+          return JSON.stringify(await referralInfo({ code: args.code ?? "", action: args.action ?? "", ...toolCtx(), signal: ctx.abort }))
         },
       },
     },

@@ -70,9 +70,28 @@ OpenAI 兼容：`/v1/chat/completions`（流式/非流式）、`/v1/models`。�
 | `rusherai_models` | 九个模型逐个 ping，返回状态码/耗时/上游错误原文 |
 | `rusherai_checkin` | 周额度签到（窗口滚动 + 余额报告） |
 | `rusherai_balance` | 余额、奖励、邀请次数、邀请码与分享链接 |
-| `rusherai_referral` | 不带参数看自己的码；带 `code=RUSHXXXXXX` 兑换邀请（邀请人 +5M） |
+| `rusherai_referral` | `action=info` 看自己的码/待领数；`action=claim` 领自己名下每个有效邀请的 5M；`code=RUSHXXXXXX` 兑换别人的码 |
 
-## 四、错误映射
+## 四、邀请活动的真实边界（Firestore 规则实测）
+
+| 动作 | 结果 |
+|---|---|
+| 写自己的 `users/{uid}`（含 `used`/`bonusTokens`/`periodStart`） | 200，零字段校验 |
+| PATCH **不带** `updateMask` | **整文档替换**（站点前端就是这么写的，所以插件始终带 mask） |
+| 写别人的 `users/{otherUid}` | 403（PATCH、`:commit`+increment 全 403） |
+| `beginTransaction` readWrite | 403（前端 JS SDK 的 `runTransaction()` 在端上不可用） |
+| 读/枚举 `referralCodes`、`referrals` | 200（含真名与头像 URL） |
+| 写 `referrals/{uid}` | 200，**只允许 create**，且 id 必须等于自己的 uid |
+| 写 `referrals/{id}` 里的 `referrerUid`/`newUserName` | 随便填（流水可伪造，但奖励拿不到） |
+
+结论：**「被邀请人替邀请人 +5M」在规则层被挡住**（站点早些时候是通的，之后收紧了）。插件的做法是把链路拆成两半，各自都在权限内、且都真的落库：
+
+1. 被邀请人 `code=...`：绑定 `referredBy` + 写 `referrals/{自己uid}` 流水；
+2. 邀请人 `action=claim`：读自己名下流水，把**自己的** `bonusTokens` 按 5M/人 记账（`claimedRefs` 记录已领 uid，重复调用不会重复领）。
+
+不写别人文档、不伪造流水、不虚报余额。
+
+## 五、错误映射
 
 | 上游 | 插件 |
 |---|---|
@@ -82,17 +101,17 @@ OpenAI 兼容：`/v1/chat/completions`（流式/非流式）、`/v1/models`。�
 | 200 里塞 `{"error":…}` | 归一成错误事件，绝不当正文吞掉 |
 | 空内容 | `502 upstream_error`，不返回空白回答 |
 
-## 五、未知项（不要当事实用）
+## 六、未知项（不要当事实用）
 
 - **上下文/输出上限**：站点没公布，插件按 128k/32k 保守声明（`src/provider.mjs` 的 `CTX/OUT`），不是厂商数据。
 - **免费池的可用性**：`gpt-6-astra` 时通时不通，其余八个常驻 404；这是上游按请求路由的行为，插件不做「隐藏不可用模型」的抖动目录。要用 `rusherai_models` 现场测。
-- **Firestore 安全规则**：客户端能写自己的 `users/{uid}`；能否靠 `:commit` 给**别人**加 `bonusTokens` 取决于规则（站点自己的前端就是这么写的，见 `references` 里的实测记录）。
+- **规则会变**：上表的 403/200 是 2026-12-11 的实测快照。站点一改规则，`rusherai_referral` 的 `ledger` 字段会显示 `failed: 403 …`，不会假装成功。
 
-## 六、开发
+## 七、开发
 
 ```bash
-node --test tests/contract.test.mjs tests/relay.test.mjs tests/firebase.test.mjs   # 32 用例
-node scripts/check.mjs                                                             # 234 项交付自检
+node --test tests/contract.test.mjs tests/relay.test.mjs tests/firebase.test.mjs   # 34 用例
+node scripts/check.mjs                                                             # 交付自检
 ```
 
 ```
