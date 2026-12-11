@@ -105,7 +105,7 @@ check(PROVIDER_NAME === "RusherAI", `PROVIDER_NAME 与显示名一致（${PROVID
 
   let calls = 0
   const r4 = await mk(async () => { calls++; return json({ error: "boom" }, 503)() })("https://x/v1/chat/completions", { method: "POST", body: JSON.stringify({ model: "sol", messages: [{ role: "user", content: "hi" }] }) })
-  check(r4.status === 502 && calls === 3, `5xx 耗尽单轮竞速（3 路）后收敛为 502（实际 status=${r4.status}, calls=${calls}）`)
+  check(r4.status === 502 && calls === 8, `5xx 耗尽单轮竞速（8 路，R14-8 默认宽度）后收敛为 502（实际 status=${r4.status}, calls=${calls}）`)
 
   let n = 0
   const r4b = await mk(async () => {

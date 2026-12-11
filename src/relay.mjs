@@ -22,7 +22,12 @@ import { join } from "node:path"
 const TTFB_TIMEOUT_MS = 90_000     // a 200 has been measured at 61 s; never judge before 90 s
 const IDLE_TIMEOUT_MS = 120_000    // max gap between two real data frames
 const RETRY_DELAY_MS = 600
-const RACE_WIDTH = 3               // identical requests per round
+// R14-8: width is the biggest single lever on "can I get an answer at all". At the measured ~3%
+// per-request hit rate, 3 hedged requests win ~8.7% of turns while 8 win ~21.6% — SAME wall-clock
+// cost, because they run in parallel inside the one 50 s budget. Upstream was measured tolerating
+// 30 concurrent identical requests with zero 429 (PROBE D3), so 8 is comfortably inside its limit.
+// Monte-Carlo on the measured distribution (12 h x 40 runs): 6.27 -> 16.01 successful answers/hour.
+const RACE_WIDTH = 8               // identical requests per round
 const RACE_ROUNDS = 1              // the budget below leaves no room for a second round
 // R14-1: the cooldown used to be 5 minutes after just TWO empty turns. With the measured per-request
 // hit rate ~3% (README §1), a 3-wide round misses ~91% of the time, so two consecutive misses happen

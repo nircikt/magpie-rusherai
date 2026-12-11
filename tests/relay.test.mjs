@@ -130,11 +130,11 @@ test("a capacity refusal keeps the account signed in (x-magpie-sign-in: kept)", 
   assert.equal(res.headers.get("x-magpie-sign-in"), "kept")
 })
 
-test("5xx burns the single race round (3 identical requests) and surfaces the 502", async () => {
+test("5xx burns the single race round (8 identical requests) and surfaces the 502", async () => {
   const fetchImpl = fakeFetch([jsonRes({ error: "boom" }, 503)])
   const relay = createRelay({ fetchImpl })
   const res = await relay("https://x/v1/chat/completions", chatInit({ model: "sol", messages: [{ role: "user", content: "hi" }] }))
-  assert.equal(fetchImpl.calls.length, 3)
+  assert.equal(fetchImpl.calls.length, 8)
   assert.equal(res.status, 502)
 })
 
@@ -283,14 +283,14 @@ test("a shut pool cools down only after a real run of misses, then answers with 
   for (let i = 1; i <= 2; i++) {
     const r = await relay("https://x/v1/chat/completions", init)
     assert.equal(r.status, 429, "a capacity refusal is retryable")
-    assert.equal(calls, i * 3, `turn ${i} must still probe upstream`)
+    assert.equal(calls, i * 8, `turn ${i} must still probe upstream`)
   }
-  // Six consecutive misses (~18 refusals) is the shutdown evidence; the next turn is served from cache.
+  // Six consecutive misses (~48 refusals at width 8) is the shutdown evidence; the next turn is served from cache.
   for (let i = 3; i <= 6; i++) await relay("https://x/v1/chat/completions", init)
-  assert.equal(calls, 18)
+  assert.equal(calls, 48)
   const cached = await relay("https://x/v1/chat/completions", init)
   assert.equal(cached.status, 429)
-  assert.equal(calls, 18, "cooldown must not re-ask upstream")
+  assert.equal(calls, 48, "cooldown must not re-ask upstream")
   assert.ok(Number(cached.headers.get("retry-after")) > 0)
   assert.ok(Number(cached.headers.get("retry-after")) <= 60, "the pause must stay short enough to detect recovery")
   assert.match((await cached.json()).error.message, /退避/)
@@ -303,12 +303,12 @@ test("cooldown survives a gateway re-boot: a fresh relay instance inherits the s
   // Instance A (first gateway boot) burns the full run of empty turns -> establishes the cooldown.
   const a = createRelay({ fetchImpl })
   for (let i = 0; i < 6; i++) await a("https://x/v1/chat/completions", init)
-  assert.equal(calls, 18)
+  assert.equal(calls, 48)
   // Instance B (a brand-new factory boot, fresh closure) must answer from the shared cache, 0 requests.
   const b = createRelay({ fetchImpl })
   const cached = await b("https://x/v1/chat/completions", init)
   assert.equal(cached.status, 429, "cooldown is a 429+Retry-After, not a model-level 404 that shelves every alias")
-  assert.equal(calls, 18, "re-booted instance must not re-ask upstream")
+  assert.equal(calls, 48, "re-booted instance must not re-ask upstream")
   assert.match((await cached.json()).error.message, /退避/)
 })
 
@@ -960,4 +960,12 @@ test("a first content frame later than 10 s is still a success, not a peek timeo
   const res = await relay("https://x/v1/chat/completions", chatInit({ model: "sol", messages: [{ role: "user", content: "hi" }], stream: true }))
   assert.equal(res.status, 200, "a slow-but-real answer must survive")
   assert.match(await res.text(), /thought it through/)
+})
+test("the default race width is 8 — the biggest lever on getting any answer at all (R14-8)", async () => {
+  // At the measured ~3% per-request hit rate, width 3 wins ~8.7% of turns and width 8 ~21.6%, for the
+  // SAME wall-clock cost (parallel inside one budget). Upstream tolerated 30 concurrent with 0x429.
+  const fetchImpl = fakeFetch([jsonRes({ error: "boom" }, 503)])
+  const relay = createRelay({ fetchImpl, state: freshState() })
+  await relay("https://x/v1/chat/completions", chatInit({ model: "sol", messages: [{ role: "user", content: "hi" }], stream: false }))
+  assert.equal(fetchImpl.calls.length, 8, "default width must be 8, not 3")
 })
