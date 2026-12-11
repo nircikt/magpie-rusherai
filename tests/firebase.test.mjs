@@ -3,8 +3,8 @@ import assert from "node:assert/strict"
 import { mkdtempSync, writeFileSync, rmSync, existsSync, readFileSync, unlinkSync, utimesSync } from "node:fs"
 import { tmpdir } from "node:os"
 import path from "node:path"
-import { checkinInfo, checkinAndClaim, balanceInfo, referralInfo, loadAccount, pingModel, withClaimLock } from "../src/tools.mjs"
-import { summarizeProfile, makeReferralCode, toFirestore, fromFirestore, commit, runQuery, cachedSession, invalidateSession, __resetSessionCache, usageCacheGet, usageCacheSet, __resetUsageCache, WEEK_MS, WEEKLY_TOKENS, signUpWithPassword, isTerminalAuthError } from "../src/firebase.mjs"
+import { checkinInfo, checkinAndClaim, balanceInfo, referralInfo, loadAccount, pingModel, withClaimLock, statusInfo } from "../src/tools.mjs"
+import { summarizeProfile, makeReferralCode, toFirestore, fromFirestore, commit, runQuery, cachedSession, invalidateSession, __resetSessionCache, usageCacheGet, usageCacheSet, __resetUsageCache, WEEK_MS, WEEKLY_TOKENS, signUpWithPassword, isTerminalAuthError, authRefresh } from "../src/firebase.mjs"
 
 beforeEach(() => { __resetSessionCache(); __resetUsageCache() })
 
@@ -509,4 +509,61 @@ test("Firebase auth failures surface in Chinese and keep the raw code for termin
   dead.rawMessage = "INVALID_REFRESH_TOKEN"
   assert.equal(isTerminalAuthError(dead), true)
   assert.equal(isTerminalAuthError(new Error("ECONNRESET")), false, "a network blip is not credential death")
+})
+
+test("pingModel treats a 200 error envelope as NOT ok — no false-positive availability (R6-P3)", async () => {
+  const fetchImpl = async () => new Response(JSON.stringify({ error: "cf challenge: please verify" }), { status: 200, headers: { "content-type": "application/json" } })
+  const r = await pingModel("sol", { fetchImpl, timeoutMs: 1000 })
+  assert.equal(r.status, 200)
+  assert.equal(r.ok, false, "a 200 carrying an error envelope must not report ok:true")
+  assert.match(r.error, /cf challenge/)
+  const okFetch = async () => new Response(JSON.stringify({ content: "pong" }), { status: 200, headers: { "content-type": "application/json" } })
+  assert.equal((await pingModel("sol", { fetchImpl: okFetch, timeoutMs: 1000 })).ok, true, "a genuine 200 content answer is ok")
+})
+
+test("statusInfo honours the host account, not the stored last-login; anonymous host shows none (R6-P3)", async () => {
+  const dir = accountDir() // store: t@example.com / REFRESH-TOKEN-VALUE
+  const fetchImpl = fakeFirestore({ profile: baseProfile() })
+  const host = await statusInfo({ directory: dir, fetchImpl, account: { access: "host@example.com", key: "HOST-REFRESH", uid: "host-uid", metadata: { email: "host@example.com", uid: "host-uid" } } })
+  assert.equal(host.login.email, "host@example.com", "must show the host's account, not the stored t@example.com")
+  assert.equal(host.login.source, "host")
+  const anon = await statusInfo({ directory: dir, fetchImpl, account: { type: "api", key: "anonymous" } })
+  assert.equal(anon.login.email, null, "an anonymous host must not leak the stored account email")
+  assert.equal(anon.login.source, "none")
+  const tool = await statusInfo({ directory: dir, fetchImpl })
+  assert.equal(tool.login.source, "stored", "the standalone tool path still falls back to the store")
+  rmSync(dir, { recursive: true, force: true })
+})
+
+test("authRefresh never uses an email-looking access field as a refresh token (R6-P3)", () => {
+  assert.equal(authRefresh({ access: "a@b.c" }), "", "an email is not a refresh token — must not mint with it")
+  assert.equal(authRefresh({ key: "REAL-REFRESH", access: "a@b.c" }), "REAL-REFRESH", "key wins")
+  assert.equal(authRefresh({ refresh: "R-ONLY" }), "R-ONLY")
+  assert.equal(authRefresh({ access: "opaque-token-no-at" }), "opaque-token-no-at", "a non-email access token is still accepted")
+  assert.equal(authRefresh({ key: "anonymous" }), "anonymous")
+})
+
+test("withSession's 50s gate ACTUALLY aborts the underlying fetch — no orphan holding the claim lock (R6-P3)", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] })
+  const dir = accountDir()
+  let sawAbort = false
+  let usersGetStarted = false
+  const fetchImpl = async (url, init = {}) => {
+    if (String(url).includes("securetoken")) return new Response(JSON.stringify({ id_token: "ID-TOKEN", refresh_token: "REFRESH-TOKEN-VALUE", user_id: UID, expires_in: "3600" }), { status: 200, headers: { "content-type": "application/json" } })
+    if (String(url).includes(`users/${UID}`)) {
+      usersGetStarted = true
+      return new Promise((_, reject) => {
+        if (init?.signal?.aborted) { sawAbort = true; reject(new Error("aborted")); return }
+        init?.signal?.addEventListener("abort", () => { sawAbort = true; reject(new Error("aborted")) })
+      })
+    }
+    return new Response("{}", { status: 404 })
+  }
+  const p = checkinInfo({ directory: dir, fetchImpl })
+  const assertion = assert.rejects(p, (e) => e.status === 504)
+  for (let i = 0; i < 50 && !usersGetStarted; i++) await Promise.resolve()
+  t.mock.timers.tick(50_000)
+  await assertion
+  assert.equal(sawAbort, true, "the gate must abort the underlying fetch signal, not just reject the race")
+  rmSync(dir, { recursive: true, force: true })
 })

@@ -232,7 +232,13 @@ export async function idTokenFrom(auth, { fetchImpl = fetch } = {}) {
 export function authRefresh(auth) {
   if (!auth) return ""
   if (typeof auth === "string") return auth.trim()
-  return String(auth.key ?? auth.refresh ?? auth.access ?? "").trim()
+  const direct = String(auth.key ?? auth.refresh ?? "").trim()
+  if (direct) return direct
+  // R6-P3: `access` holds the account EMAIL for login records, not a refresh token. Only accept it as
+  // a last-resort token when it does not look like an email — else a malformed record (key lost) would
+  // send the email to securetoken → INVALID_REFRESH_TOKEN → wrongly mark a live account expired.
+  const access = String(auth.access ?? "").trim()
+  return access.includes("@") ? "" : access
 }
 
 // ---- firestore ----------------------------------------------------------------------------

@@ -1,7 +1,9 @@
 import test from "node:test"
 import assert from "node:assert/strict"
+import { createRequire } from "node:module"
 import { RusherAIPlugin } from "../index.mjs"
 import { MODEL_IDS, modelsForConfig, modelsForProvider, CHAT_ENDPOINT } from "../src/provider.mjs"
+const pkg = createRequire(import.meta.url)("../package.json")
 
 const boot = async (options = {}) => RusherAIPlugin({ directory: "" }, { fetch: globalThis.fetch, ...options })
 const authStub = () => async () => ({ type: "api", key: "anonymous" })
@@ -166,4 +168,56 @@ test("an expired weekly window reads 0% and bonus credit is a separate non-routi
   const bonus = u.windows.find((w) => w.aside === true)
   assert.ok(bonus && bonus.balance === 5_000_000, "bonus credit is an aside window with a balance")
   assert.ok(bonus.used == null, "a non-routing aside window must never carry `used`")
+})
+
+test("the MAIN quota window must not carry a truthy aside — host coerces it to true and drops it from routing (R6-1, P1)", async () => {
+  // bonus>0 used to set aside:"奖励 …" on the weekly window; the host normalises aside:!!w.aside → true,
+  // excluding the main used/limit window from routing (an exhausted account would sort to the front).
+  const plugin = await RusherAIPlugin({ directory: "" }, { fetch: fakeAuthFetch(profileFields()) })
+  const u = await plugin.auth.usage(async () => ({ type: "api", key: "REFRESH-ASIDE-MAIN" }))
+  const weekly = u.windows.find((w) => w.name === "每周额度")
+  assert.ok(weekly, "weekly window present")
+  assert.ok(!weekly.aside, "the main quota window must have NO truthy aside (string or bool) — it must stay routable")
+  assert.equal(weekly.used, 24, "12M/50M = 24% used must be visible to routing")
+  assert.equal(weekly.limit, 100)
+})
+
+test("weekly display uses weekly-only remaining, not bonus-inflated available (R6-4)", async () => {
+  const plugin = await RusherAIPlugin({ directory: "" }, { fetch: fakeAuthFetch(profileFields()) })
+  const u = await plugin.auth.usage(async () => ({ type: "api", key: "REFRESH-DISPLAY" }))
+  const weekly = u.windows.find((w) => w.name === "每周额度")
+  // used 12M → weeklyLeft 38M; bonus 5M lives in its own window, NOT in this numerator.
+  assert.match(weekly.display, /^38\.00M \/ 50\.00M/, "display must not read 43.00M/50.00M (bonus in numerator)")
+})
+
+test("auth.maxConcurrency equals the manifest — auth overrides pkg, so a stale 1 silently defeats D4 (R6-2)", async () => {
+  const plugin = await boot()
+  assert.equal(plugin.auth.maxConcurrency, pkg.magpie.maxConcurrency, "auth-level value wins; keep it equal to the manifest")
+  assert.equal(plugin.auth.maxConcurrency, 3, "D4 raised concurrency to 3 (free pool measured 30 concurrent, 0×429)")
+})
+
+test("usage() self-heals a Firestore 401 by invalidate + re-mint once, like the tools path (R6-F3)", async () => {
+  let mints = 0
+  let usersGets = 0
+  const J = (obj, status = 200) => new Response(JSON.stringify(obj), { status, headers: { "content-type": "application/json" } })
+  const fetchImpl = async (url) => {
+    const u = String(url)
+    if (u.includes("securetoken")) {
+      mints++
+      return J({ id_token: "ID-TOKEN", user_id: "uid-1", refresh_token: "REFRESH-401", expires_in: "3600", token_type: "Bearer", project_id: "aichat-1a829" })
+    }
+    if (u.includes("/documents/users/")) {
+      usersGets++
+      // First read with the cached ID token is revoked early (401); after re-mint it succeeds.
+      if (usersGets === 1) return J({ error: { code: 401, message: "Request had invalid authentication credentials.", status: "UNAUTHENTICATED" } }, 401)
+      return J({ name: "projects/aichat-1a829/databases/(default)/documents/users/uid-1", fields: profileFields() })
+    }
+    return J({})
+  }
+  const plugin = await RusherAIPlugin({ directory: "" }, { fetch: fetchImpl })
+  const u = await plugin.auth.usage(async () => ({ type: "api", key: "REFRESH-401" }))
+  assert.ok(Array.isArray(u.windows) && u.windows.length > 0, "usage must recover windows after the 401 re-mint, not stay stuck on kept")
+  assert.notEqual(u.signIn, "expired", "a 401 on a permanent refresh token is not credential death")
+  assert.ok(mints >= 2, `must re-mint after invalidate (mints=${mints})`)
+  assert.ok(usersGets >= 2, `must retry the read (usersGets=${usersGets})`)
 })

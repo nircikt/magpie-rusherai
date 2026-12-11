@@ -1,5 +1,31 @@
 # Changelog
 
+## 0.2.8 — 2026-12-11
+
+第六轮全面自检（对照 dsh-plugin-dev 契约 + magpie.exe 0.1.5560 内嵌 JS 运行时源码逐行核对）。独立 audit-r6 子代理 fresh-eyes 审计（假 fetch 注入真实源码实证）+ 本人逐文件复核。本轮聚焦「宿主契约口径分裂」与「读路径自愈缺失」，全部为真实可复现缺陷，无误修。
+
+**正确性修复（audit-r6 确认 + 本人实证）**
+- **R6-1（P1）主额度窗被踢出路由**：`windowsFrom` 曾给「每周额度」主窗设 `aside:"奖励 N.NNM"`（字符串）。宿主 `usageOf` 归一 `aside:!!w.aside` 把任何 truthy 强转 `true` → 主 used/limit 窗被路由忽略（铁律「耗尽账号排队首」灾难类：used=98 也不 spent）。网关实测坐实（bonus 5M 账号主窗 `aside:true`）。改为**主窗绝不带 aside**，奖励单独走 `aside:true+balance` 窗。
+- **R6-2（P2）auth.maxConcurrency 覆盖 manifest**：契约 `declared()` 中 auth 级值优先于 pkg。auth 残留 `maxConcurrency:1` 使 D4「并发 3」实际未生效（宿主 effective=1）。对齐为 **3**，并加自检断言两处一致。
+- **R6-3（P2）超时+新鲜拒绝 shelve 口径分裂**：慢池超时且近期有真实拒绝时曾返 `404 model_unavailable`（shelve 全部 9 别名），与 D1 冷却路径的 `429+Retry-After`（防 shelve）口径分裂。超时本无当前上游裁决，归 404 语义错误。改为 **429 rate_limited + Retry-After**（退避信号，保留模型注册，冷却结束自动恢复）；冷却 streak 仍照常累加。干净当前 404 仍 404（真实拒绝，契约正确）。
+- **R6-F3（P2）usage 读 401 从不自愈**：usage 直接 `cachedSession→ensureProfile`，catch 只判 terminal/kept，**无 invalidateSession**；而工具路径 withSession 会 invalidate+重铸一次。idToken 被提前吊销/时钟偏移时，usage 每 5s 拿同一枚死 token 打 Firestore→401→kept，**循环 ~59 分钟**（额度卡片长期报错、路由 windows 空）。改为 usage catch 对 401 先 `invalidateSession` 再重铸重试一次，与工具路径同口径。假 fetch 实证：铸币 1→2、读 1→2、窗口恢复。
+
+**健壮性 / 显示（P3）**
+- **withSession 硬闸真 abort**：50s 硬闸此前只 `Promise.race` 拒绝、**无自己的 AbortController**；`auth.checkin` 不传 signal → 底层 Firestore fetch 无取消，孤儿请求活到进程退出并持有 claim 锁喂 60s stale-reclaim 双领窗。改为自建 controller，闸触发 `ctrl.abort()`，opSignal=`AbortSignal.any([ctx.signal,ctrl.signal])` 透传到 op 与 sessionOf。mock timers 实证：快进 50s 后底层 signal `aborted=true`。
+- **statusInfo 账号错位**：卡片「体检」曾恒读存储最近登录，忽略 `ctx.account`。改为优先宿主当前账号（匿名宿主显示 none，不泄露存储邮箱），独立工具路径仍回退存储。
+- **pingModel 假阳**：200+error 信封（CF 挑战/隐藏业务错误）曾报 `ok:true`。改为 `ok:res.ok && !payload?.error`，200 带 error 时 surfaced 错误文本。
+- **authRefresh 邮箱兜底**：`key ?? refresh ?? access` 在畸形记录（key 丢失剩 access=邮箱）会拿邮箱去 securetoken→INVALID_REFRESH_TOKEN→误标 expired。改为 access 含 `@` 时排除。
+- **R6-4 display 分子含奖励**：每周窗 display 曾用 `s.available`（=weeklyLeft+bonus），bonus 5M 时显示「55.00M / 50.00M」分子>分母误导。改为只算周额度剩余 `weeklyLeft`。
+- **R6-5** 竞速注释「4 is the cap」更正为「8 is the cap (D3)」。
+
+**回归 / 自检补强（漏网根因）**
+- 新增 8 条回归：主窗无 truthy aside（R6-1）、display 周额度分子（R6-4）、auth.maxConcurrency===manifest（R6-2）、usage 401 自愈（R6-F3）、pingModel 200+error 非 ok、statusInfo 宿主账号优先、authRefresh 拒邮箱、withSession 硬闸真 abort（mock timers）。
+- check.mjs 补 5 项行为断言：超时+拒绝 429、auth/manifest 并发一致、主窗无 aside、主窗 used 如实、奖励窗 aside+balance。
+
+测试 98 → **106**；自检 243 → **248** 项通过；FFFD 坏字符 0。
+
+**经复核不改（披露而非误修）**：per-pool 冷却（PROBE §8 九模型同池同 404 分支）；grace 3s 取舍（仅真实 404 落定后启动）；reasoning_content（上游成功帧只发 delta.content）；单槽存储（A1 已收窄写路径，多账号池为未来项）。
+
 ## 0.2.7 — 2026-12-11
 
 第五轮全面自检（功能完整性 / 效率 / 协议速度 / 残留 bug，对照 dsh-plugin-dev 技能契约）。独立 audit-r5 子代理 fresh-eyes 审计 + 本人逐文件复核 + 假 fetch 实证。本轮先把站点真实可达能力补全，再修审计确认的正确性缺陷与效率余量。

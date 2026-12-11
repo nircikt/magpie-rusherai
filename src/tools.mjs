@@ -82,9 +82,9 @@ function requireAccount(ctx) {
   return account
 }
 
-async function sessionOf(ctx) {
+async function sessionOf(ctx, opSignal) {
   const account = requireAccount(ctx)
-  const fresh = await cachedSession({ refreshToken: authRefresh(account), fetchImpl: ctx?.fetchImpl ?? fetch, signal: ctx?.signal })
+  const fresh = await cachedSession({ refreshToken: authRefresh(account), fetchImpl: ctx?.fetchImpl ?? fetch, signal: opSignal ?? ctx?.signal })
   // Only persist a rotated token back to the single-slot store when we loaded FROM that store; an
   // explicit host account (ctx.account) must not clobber the stored last-login record.
   if (!ctx?.account && fresh.refreshToken && fresh.refreshToken !== authRefresh(account)) {
@@ -103,23 +103,30 @@ const SESSION_OP_BUDGET_MS = 50_000
 async function withSession(ctx, op) {
   const account = requireAccount(ctx)
   const refreshToken = authRefresh(account)
+  // R6-P3: the hard gate must ACTUALLY abort the underlying Firestore fetch, not just reject the
+  // race. auth.checkin passes no ctx.signal, so without our own controller a black-hole request
+  // orphans until process exit AND keeps the claim lock held past the 60 s stale window (feeding the
+  // double-claim path). opSignal combines the caller's signal with ours; the gate aborts it.
+  const ctrl = new AbortController()
+  const opSignal = ctx?.signal ? AbortSignal.any([ctx.signal, ctrl.signal]) : ctrl.signal
   let timer
   const gate = new Promise((_, reject) => {
     timer = setTimeout(() => {
+      ctrl.abort(new Error("Firestore 操作超时"))
       const e = new Error("Firestore 操作超时（50 s 硬预算，上游可能吞掉了取消信号）")
       e.status = 504; e.code = "upstream_timeout"
       reject(e)
     }, SESSION_OP_BUDGET_MS)
   })
   const work = (async () => {
-    let session = await sessionOf(ctx)
+    let session = await sessionOf(ctx, opSignal)
     try {
-      return await op(session)
+      return await op(session, opSignal)
     } catch (error) {
       if (error?.status !== 401) throw error
       invalidateSession(refreshToken)
-      session = await sessionOf(ctx)
-      return await op(session)
+      session = await sessionOf(ctx, opSignal)
+      return await op(session, opSignal)
     }
   })()
   work.catch(() => { /* late rejection after the gate won must not be unhandled */ })
@@ -150,12 +157,15 @@ export async function pingModel(model, { fetchImpl = fetch, signal, timeoutMs = 
     try { payload = JSON.parse(text) } catch { payload = { raw: text.slice(0, 200) } }
     const message = payload?.error ?? payload?.message ?? ""
     const msgText = typeof message === "string" ? message : JSON.stringify(message)
+    // R6-P3: a 200 carrying an error envelope (CF challenge / hidden business error) is NOT a success.
+    // ok must reflect the envelope, else the availability probe reports a false positive.
+    const hasError = Boolean(payload?.error)
     return {
       model,
-      ok: res.ok,
+      ok: res.ok && !hasError,
       status: res.status,
       ms: Date.now() - started,
-      ...(res.ok ? {} : { error: String(msgText).slice(0, 240) }),
+      ...(res.ok && !hasError ? {} : { error: String(msgText).slice(0, 240) }),
     }
   })()
   probe.catch(() => { /* late rejection after the guard won must not be unhandled */ })
@@ -185,7 +195,17 @@ async function mapLimit(items, limit, fn) {
 
 export async function statusInfo(ctx = {}) {
   const fetchImpl = ctx.fetchImpl ?? fetch
-  const account = loadAccount({ directory: ctx.directory ?? "" })
+  // R6-P3: honour the host's SPECIFIC account (ctx.account) for the login display instead of the
+  // global stored last-login. When the host explicitly passes an account (even anonymous) reflect
+  // THAT; only fall back to the store when no host account is given (the standalone tool path).
+  const explicit = ctx?.account
+  const hasExplicit = explicit !== undefined && explicit !== null
+  const account = hasExplicit
+    ? (authRefresh(explicit) && authRefresh(explicit) !== "anonymous" ? explicit : null)
+    : loadAccount({ directory: ctx.directory ?? "", accountFile: ctx?.accountFile })
+  const loginEmail = account ? (account.email || account.access || account.metadata?.email || null) : null
+  const loginUid = account ? (account.uid || account.metadata?.uid || null) : null
+  const loginSource = hasExplicit ? (account ? "host" : "none") : (account ? "stored" : "none")
   let health = null
   let healthTimer
   try {
@@ -211,7 +231,7 @@ export async function statusInfo(ctx = {}) {
     workerHealth: health,
     chatEndpoint: CHAT_ENDPOINT,
     models: MODEL_IDS,
-    login: account ? { email: account.email || null, uid: account.uid || null, source: "stored" } : { email: null, uid: null, source: "none" },
+    login: { email: loginEmail, uid: loginUid, source: loginSource },
     reachability: probes,
     note: "聊天端点免登录；登录只用于额度/签到/邀请（Firestore users/{uid}）",
   }
@@ -254,8 +274,8 @@ export async function ensureProfile({ idToken, uid, email, displayName, fetchImp
 // what changed — no invented "+N tokens claimed today".
 export async function checkinInfo(ctx = {}) {
   const fetchImpl = ctx.fetchImpl ?? fetch
-  const signal = ctx.signal
-  return await withSession(ctx, async ({ idToken, uid, email }) => {
+  return await withSession(ctx, async ({ idToken, uid, email }, opSignal) => {
+    const signal = opSignal ?? ctx.signal
     const { profile, created } = await ensureProfile({ idToken, uid, email, fetchImpl, signal })
     const now = Date.now()
     const summaryBefore = summarizeProfile(profile)
@@ -322,8 +342,8 @@ export async function checkinAndClaim(ctx = {}) {
 
 export async function balanceInfo(ctx = {}) {
   const fetchImpl = ctx.fetchImpl ?? fetch
-  const signal = ctx.signal
-  return await withSession(ctx, async ({ idToken, uid, email }) => {
+  return await withSession(ctx, async ({ idToken, uid, email }, opSignal) => {
+    const signal = opSignal ?? ctx.signal
     const { profile, created } = await ensureProfile({ idToken, uid, email, fetchImpl, signal })
     const summary = summarizeProfile(profile)
     let referrals = []
@@ -364,13 +384,13 @@ async function pendingInvites({ uid, idToken, profile, fetchImpl, signal }) {
 }
 
 export async function referralInfo({ code = "", action = "", ...ctx } = {}) {
-  return await withSession(ctx, (session) => referralInfoAuthed({ code, action, ctx, session }))
+  return await withSession(ctx, (session, opSignal) => referralInfoAuthed({ code, action, ctx, session, opSignal }))
 }
 
-async function referralInfoAuthed({ code, action, ctx, session }) {
+async function referralInfoAuthed({ code, action, ctx, session, opSignal }) {
   const { idToken, uid, email } = session
   const fetchImpl = ctx.fetchImpl ?? fetch
-  const signal = ctx.signal
+  const signal = opSignal ?? ctx.signal
   const { profile } = await ensureProfile({ idToken, uid, email, fetchImpl, signal })
   const summary = summarizeProfile(profile)
   const wanted = String(code ?? "").trim().toUpperCase().replace(/[^A-Z0-9]/g, "")

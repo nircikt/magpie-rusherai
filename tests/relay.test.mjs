@@ -135,7 +135,10 @@ test("a turn that outlives its budget answers with the last real refusal, not 'n
   assert.equal((await relay("https://x/v1/chat/completions", init)).status, 404)
   hang = true
   const res = await relay("https://x/v1/chat/completions", init)
-  assert.equal(res.status, 404)
+  // R6-3: a timeout quoting a fresh refusal is a BACKOFF (429 + Retry-After), not a 404 that shelves
+  // all 9 aliases — same anti-shelf rationale as the cooling path (D1). The real refusal is quoted.
+  assert.equal(res.status, 429)
+  assert.ok(Number(res.headers.get("retry-after")) > 0, "429 must carry Retry-After")
   const message = (await res.json()).error.message
   assert.match(message, /上游没有应答/)
   assert.match(message, /unavailable for free/)
@@ -498,7 +501,10 @@ test("a slow pool timing out with a real refusal on record still cools down (eff
   const t1 = await relay("https://x/v1/chat/completions", init)
   assert.equal(t1.status, 404)
   const t2 = await relay("https://x/v1/chat/completions", init)
-  assert.equal(t2.status, 404, "a timeout quoting the fresh refusal is a 404 and must feed the cooldown streak")
+  // R6-3: the timeout quoting the fresh refusal backs off (429) instead of shelving (404), and STILL
+  // feeds the cooldown streak so the next turn is the instant cached verdict.
+  assert.equal(t2.status, 429, "a timeout quoting the fresh refusal backs off (429), not shelves (404)")
+  assert.ok(Number(t2.headers.get("retry-after")) > 0, "429 must carry Retry-After")
   const before = calls
   const t3 = await relay("https://x/v1/chat/completions", init)
   assert.equal(t3.status, 429, "cooldown must back off without shelving the model")

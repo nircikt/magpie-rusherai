@@ -18,7 +18,7 @@
 import { createRequire } from "node:module"
 import { BASE, CHAT_ENDPOINT, DEFAULT_MODEL, ICON, MODEL_IDS, PROVIDER, PROVIDER_NAME, SITE_ORIGIN, WORKER_ORIGIN, modelsForConfig, modelsForProvider } from "./src/provider.mjs"
 import { createRelay, USER_AGENT } from "./src/relay.mjs"
-import { WEEKLY_TOKENS, WEEK_MS, authRefresh, cachedSession, signInWithPassword, signUpWithPassword, lookupAccount, summarizeProfile, refreshSession, usageCacheGet, usageCacheSet, isTerminalAuthError } from "./src/firebase.mjs"
+import { WEEKLY_TOKENS, WEEK_MS, authRefresh, cachedSession, signInWithPassword, signUpWithPassword, lookupAccount, summarizeProfile, refreshSession, usageCacheGet, usageCacheSet, isTerminalAuthError, invalidateSession } from "./src/firebase.mjs"
 import { balanceInfo, checkinInfo, checkinAndClaim, ensureProfile, modelsInfo, referralInfo, saveAccount, statusInfo } from "./src/tools.mjs"
 
 const VERSION = createRequire(import.meta.url)("./package.json").version
@@ -41,7 +41,7 @@ export const RusherAIPlugin = async (ctx = {}, options = {}) => {
     deepSearch: options?.deepSearch === true,
     systemPrefix: typeof options?.systemPrefix === "string" ? options.systemPrefix : "",
     // The free pool answers 404 ~97% of the time per request, so a small identical batch is
-    // the only practical way to get an answer; 1 disables the race, 4 is the cap.
+    // the only practical way to get an answer; 1 disables the race, 8 is the cap (D3).
     race: Number(options?.race) || undefined,
     rounds: Number(options?.rounds) || undefined,
     // Grace after the first refusal for a sibling 200 to land (ms). 0 disables early exit.
@@ -116,7 +116,10 @@ export const RusherAIPlugin = async (ctx = {}, options = {}) => {
     auth: {
       provider: PROVIDER,
       icon: ICON,
-      maxConcurrency: 1,
+      // R6-2: auth.maxConcurrency OVERRIDES package.json magpie.maxConcurrency (contract §P1: auth
+      // wins). This was 1, silently defeating D4's raise to 3 — effective concurrency stayed 1.
+      // Keep it equal to the manifest (3): the free pool measured 30 concurrent with 0×429.
+      maxConcurrency: 3,
 
       methods: [
         {
@@ -272,9 +275,23 @@ export const RusherAIPlugin = async (ctx = {}, options = {}) => {
           // directly instead of a second getDoc of the same users/{uid} (P2-6).
           const value = await Promise.race([
             (async () => {
-              const session = await cachedSession({ refreshToken: refresh, fetchImpl, signal })
-              const { profile } = await ensureProfile({ idToken: session.idToken, uid: session.uid, email: session.email ?? "", fetchImpl, signal })
-              return { plan: "RusherAI Free · 50M tokens / 7 天", windows: windowsFrom(profile) }
+              const readProfile = (sess) => ensureProfile({ idToken: sess.idToken, uid: sess.uid, email: sess.email ?? "", fetchImpl, signal })
+              let session = await cachedSession({ refreshToken: refresh, fetchImpl, signal })
+              let result
+              try {
+                result = await readProfile(session)
+              } catch (e) {
+                // R6-F3: a 401 means the cached ID token was revoked early / clock skew. The tools
+                // path (withSession) self-heals by invalidate + re-mint ONCE; usage must match, or the
+                // dead token is re-served from the session cache until its natural ~59 min expiry and
+                // the quota card stays stuck on signIn:kept with empty windows. The refresh token is
+                // permanent, so a 401 is not credential death — re-mint and retry the idempotent read.
+                if (e?.status !== 401) throw e
+                invalidateSession(refresh)
+                session = await cachedSession({ refreshToken: refresh, fetchImpl, signal })
+                result = await readProfile(session)
+              }
+              return { plan: "RusherAI Free · 50M tokens / 7 天", windows: windowsFrom(result.profile) }
             })(),
             new Promise((_, reject) => { timer = setTimeout(() => { ctrl.abort(new Error("usage timeout")); reject(new Error("usage timeout")) }, USAGE_TIMEOUT_MS) }),
           ])
@@ -420,16 +437,22 @@ export const RusherAIPlugin = async (ctx = {}, options = {}) => {
 function windowsFrom(raw) {
   const s = summarizeProfile(raw)
   if (!s) return []
+  // B7: an expired window means the used counter is stale (site/client rolls it on check-in).
+  // Reflect the rolled-over state (0% used, full weekly remaining) instead of last week's usage.
+  const expired = s.windowExpired
+  const weeklyLeft = expired ? s.weeklyTokens : s.weeklyLeft
   return [{
     name: "每周额度",
-    // B7: an expired window means the used counter is stale (site/client rolls it on check-in).
-    // Reflect 0% in the read path instead of reporting a past resetsAt with last week's usage.
-    used: s.windowExpired ? 0 : s.usedPct,
+    used: expired ? 0 : s.usedPct,
     limit: 100,
     ...(s.periodEnds ? { resetsAt: new Date(s.periodEnds).toISOString() } : {}),
     span: Math.round(WEEK_MS / 1000),
-    display: `${(s.available / 1e6).toFixed(2)}M / ${(s.weeklyTokens / 1e6).toFixed(2)}M${s.windowExpired ? "（窗口已到期，签到后归零）" : ""}`,
-    aside: s.bonusTokens ? `奖励 ${(s.bonusTokens / 1e6).toFixed(2)}M` : undefined,
+    // R6-1: NO `aside` on the MAIN quota window. The host coerces any truthy aside (even a string)
+    // to aside:true, which EXCLUDES the window from routing — the old `aside:"奖励 …"` annotation
+    // silently hid used% from routing for every bonus>0 account (live-proven via gateway quotas:
+    // 每周额度 came back aside:true). Bonus lives in its own non-routing window below.
+    // R6-4: display uses weekly-only remaining; bonus in the numerator read as >100% of the limit.
+    display: `${(weeklyLeft / 1e6).toFixed(2)}M / ${(s.weeklyTokens / 1e6).toFixed(2)}M${expired ? "（窗口已到期，签到后归零）" : ""}`,
   }, ...(s.bonusTokens > 0 ? [{
     // E3: bonus credit is a separate, non-routing window (contract §P4.3 iron rule 2: aside + balance,
     // never `used`, or the host will treat it as exhaustible capacity and shelve the model).

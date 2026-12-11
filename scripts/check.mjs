@@ -101,6 +101,38 @@ try {
   const r5 = await mk(async () => json({ error: "rate_limit exceeded" }, 429)())("https://x/v1/chat/completions", { method: "POST", body: JSON.stringify({ model: "sol", messages: [{ role: "user", content: "hi" }] }) })
   check(r5.status === 429 && r5.headers.get("retry-after") === "2", "429 带 retry-after")
 
+  // R6-3: a timeout quoting a fresh refusal must back off (429 + Retry-After), never shelf (404).
+  let c6 = 0
+  const mk6 = createRelay({
+    fetchImpl: async () => { c6++; return c6 === 1 ? json({ error: "This model is unavailable for free. use a/b" }, 404)() : new Promise(() => {}) },
+    options: { race: 1, rounds: 1, grace: 0, deadline: 300 },
+    state: { emptyStreak: 0, cooldownUntil: 0, lastRefusal: null },
+  })
+  const init6 = { method: "POST", body: JSON.stringify({ model: "sol", messages: [{ role: "user", content: "hi" }], stream: false }) }
+  await mk6("https://x/v1/chat/completions", init6) // clean 404 → streak 1
+  const r6 = await mk6("https://x/v1/chat/completions", init6) // timeout with fresh refusal
+  check(r6.status === 429 && Number(r6.headers.get("retry-after")) > 0, `超时+新鲜拒绝退避 429 而非 shelve 404（实际 ${r6.status}）`)
+
+  // R6-2: auth-level maxConcurrency OVERRIDES the manifest (contract) — a stale 1 silently defeats D4.
+  check(hooks.auth?.maxConcurrency === pkg.magpie?.maxConcurrency, `auth.maxConcurrency 与 manifest 一致（${hooks.auth?.maxConcurrency} vs ${pkg.magpie?.maxConcurrency}）`)
+
+  // R6-1: the MAIN quota window must never carry a truthy aside — the host coerces any string to true
+  // and drops the window from routing. Fake a bonus>0 profile and inspect the weekly window shape.
+  const fakeProfileFetch = async (url) => {
+    const u = String(url)
+    const J = (o, s = 200) => new Response(JSON.stringify(o), { status: s, headers: { "content-type": "application/json" } })
+    if (u.includes("securetoken")) return J({ id_token: "ID", user_id: "uid-check", refresh_token: "CHECK-R6", expires_in: "3600" })
+    if (u.includes("/documents/users/")) return J({ fields: { used: { integerValue: "12000000" }, periodStart: { integerValue: String(Date.now() - 3_600_000) }, bonusTokens: { integerValue: "5000000" }, weeklyTokens: { integerValue: "50000000" }, referralCount: { integerValue: "0" } } })
+    return J({})
+  }
+  const hooksR6 = await factories[0][1]({ client: {} }, { fetch: fakeProfileFetch })
+  const uR6 = await hooksR6.auth.usage(async () => ({ type: "api", key: "CHECK-R6-ASIDE" }))
+  const weeklyR6 = (uR6.windows ?? []).find((w) => w.name === "每周额度")
+  check(!!weeklyR6 && !weeklyR6.aside, "主额度窗无 truthy aside（宿主强转 true 会踢出路由，R6-1）")
+  check(weeklyR6?.used === 24, `主额度窗 used 如实上报 24%（实际 ${weeklyR6?.used}）`)
+  const bonusR6 = (uR6.windows ?? []).find((w) => w.aside === true)
+  check(bonusR6?.balance === 5_000_000 && bonusR6.used == null, "奖励窗 aside:true 且只带 balance（E3）")
+
   for (const name of ["status", "models", "checkin", "balance", "referral"]) {
     check(typeof hooks.tool?.[name]?.execute === "function", `工具 ${name} 存在且有 execute`)
     check(hooks.tool?.[name]?.args?.type === "object" && hooks.tool?.[name]?.args?.additionalProperties === false, `工具 ${name} args 是闭合 JSON Schema`)

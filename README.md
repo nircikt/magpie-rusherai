@@ -77,7 +77,7 @@ OpenAI 兼容：`/v1/chat/completions`（流式/非流式）、`/v1/models`。�
 （`thinking`/`deepSearch` 就是站点那两个开关；开着更慢，且免费池更容易回 404。）
 
 ### 额度卡片（`auth.usage`）
-读 Firestore `users/{uid}` → 「每周额度」窗口：已用百分比（`used/weeklyTokens`）、下次刷新时间；窗口已到期时读 0%（签到后归零，不报上周旧值）。奖励 tokens >0 时另给一个 `aside:true + balance` 的「邀请奖励」窗口（不参与路由，绝不带 `used`）。未登录时不给窗口（不编造 0）。
+读 Firestore `users/{uid}` → 「每周额度」窗口：已用百分比（`used/weeklyTokens`）、下次刷新时间；窗口已到期时读 0%（签到后归零，不报上周旧值）。**主窗绝不带 `aside`**（宿主把任何 truthy aside 强转 true 并踢出路由，0.2.8 修）；display 分子只算周额度剩余，不把奖励算进去。奖励 tokens >0 时另给一个 `aside:true + balance` 的「邀请奖励」窗口（不参与路由，绝不带 `used`）。未登录时不给窗口（不编造 0）。usage 读遇 Firestore 401 会 invalidate + 重铸一次自愈（与工具路径同口径，0.2.8 修）。
 
 宿主声明 `cardActions:true` 时，卡片带 **4 个可达按钮**（`auth.action`）：签到·刷新周额度 / 领邀请奖励（写动作在前，均带 confirm 确认文案）/ 余额·邀请详情 / 体检·模型清单。匿名下写按钮返回登录提示；旧宿主（无 cardActions）不声明按钮。按钮**不落盘缓存**——60s 缓存只存窗口数据，按当前宿主能力现算。
 
@@ -186,9 +186,15 @@ src/firebase-key.mjs 站点公开的 Firebase Web API key（唯一持有处）
 | **0.2.7 B7/E3 窗口形状** | 8 天前 periodStart + bonus 5M | 每周窗 `used:0`（不报上周旧值）；奖励窗 `aside:true+balance`，无 `used` |
 | **0.2.7 D3 宽 8** | `race:8` 假上游 | 8 路齐发（上限 4→8，实测 30 并发 0×429） |
 | **0.2.7 reasoning_effort 映射** | `reasoning_effort:"high"` / `"none"` | 上游 body `thinking:true` / `false`；`web_search:true`→`deepSearch:true` |
-| 单元测试 | `node --test` | **98/98 通过**（0.2.6 的 85 + 第五轮 13 回归） |
-| 交付自检 | `node scripts/check.mjs` | **243 项全部通过** |
+| **0.2.8 R6-1 主窗可路由** | bonus 5M 账号读 usage（网关实测 + 假 fetch） | 每周窗 **无 aside**、`used:24` 如实上报（修复前 `aside:"奖励 5.00M"` 被宿主强转 true → 主窗踢出路由，耗尽账号排队首） |
+| **0.2.8 R6-2 并发一致** | `auth.maxConcurrency` vs manifest | 两处均 **3**（修复前 auth 残留 1，契约 auth 覆盖 manifest → D4 实际未生效） |
+| **0.2.8 R6-3 超时不 shelve** | 干净 404 后慢池超时（deadline 内无应答） | **429 + Retry-After**（修复前 404 model_unavailable shelve 全部 9 别名，与 D1 口径分裂） |
+| **0.2.8 R6-F3 usage 401 自愈** | 假 fetch：securetoken 恒 200、users GET 首次 401 | 铸币 **2 次**、读 2 次、窗口恢复（修复前死 token 循环 ~59 分钟，卡片恒 kept 空窗） |
+| **0.2.8 硬闸真 abort** | mock timers 快进 50s + 黑洞 fetch | 底层 fetch signal **aborted=true**（修复前只拒绝 race，孤儿请求持有 claim 锁喂双领窗） |
+| **0.2.8 体检账号/假阳** | `ctx.account`=host 账号 / 200+error 信封 | status 显示 host 邮箱（非存储最近登录）；pingModel `ok:false`（修复前假阳） |
+| 单元测试 | `node --test` | **106/106 通过**（0.2.7 的 98 + 第六轮 8 回归） |
+| 交付自检 | `node scripts/check.mjs` | **248 项全部通过** |
 
-> 上游免费池排队延迟（404 p50 ~46 s）是服务器行为，插件无法压缩；插件的价值在于：① 50 s 硬预算**真正生效**（不再被吞信号的 fetch 拖到 90 s）；② 首个拒绝后 3 s 宽限提前退出（仅对真实上游状态启动，传输错误不误杀兄弟）；③ **落盘冷却缓存让第二回合之后的请求 0 s 应答**，并消除 504 触发的网关重试放大；④ 0.2.4 修复邀请流水对真实 API 静默全废（#224）、流式错误伪装成功，并把登录态 idToken 落盘缓存；⑤ 0.2.5 修复 redeem 换码/并发分叉错领（P1）、claim 本机并发双领、流式预读裸抛/无预算/丢 Retry-After/无信息首帧、usage 缓存落盘与 TTL 现取、idToken 401 失效回路、探测硬超时；⑥ 0.2.6 根治 claim 锁双领残留（原子 rename 抢占 + Firestore 50s 硬闸）、deadline 保留已落定真实拒绝、grace 仅对慢 404 启动、未知 action 拒绝落穿、查询失败不误报空、上游 Retry-After 透传；⑦ 0.2.7 补全额度卡片 4 按钮 + 签到自动领邀请 + reasoning_effort/web_search 映射 + invitedBy/奖励窗口，修 B1 缓存泄露按钮、C1 终局 token 误 kept、A1 写落别账号、B2 双闸串行超时、B7 过期窗旧值，冷却改 429 退避不 shelve、竞速上限 8、并发 3、Firebase 错误中文化。
+> 上游免费池排队延迟（404 p50 ~46 s）是服务器行为，插件无法压缩；插件的价值在于：① 50 s 硬预算**真正生效**（不再被吞信号的 fetch 拖到 90 s）；② 首个拒绝后 3 s 宽限提前退出（仅对真实上游状态启动，传输错误不误杀兄弟）；③ **落盘冷却缓存让第二回合之后的请求 0 s 应答**，并消除 504 触发的网关重试放大；④ 0.2.4 修复邀请流水对真实 API 静默全废（#224）、流式错误伪装成功，并把登录态 idToken 落盘缓存；⑤ 0.2.5 修复 redeem 换码/并发分叉错领（P1）、claim 本机并发双领、流式预读裸抛/无预算/丢 Retry-After/无信息首帧、usage 缓存落盘与 TTL 现取、idToken 401 失效回路、探测硬超时；⑥ 0.2.6 根治 claim 锁双领残留（原子 rename 抢占 + Firestore 50s 硬闸）、deadline 保留已落定真实拒绝、grace 仅对慢 404 启动、未知 action 拒绝落穿、查询失败不误报空、上游 Retry-After 透传；⑦ 0.2.7 补全额度卡片 4 按钮 + 签到自动领邀请 + reasoning_effort/web_search 映射 + invitedBy/奖励窗口，修 B1 缓存泄露按钮、C1 终局 token 误 kept、A1 写落别账号、B2 双闸串行超时、B7 过期窗旧值，冷却改 429 退避不 shelve、竞速上限 8、并发 3、Firebase 错误中文化；⑧ 0.2.8 第六轮自检（audit-r6 子代理 + 本人复核，宿主内嵌运行时源码逐行核对）：主额度窗去掉会被宿主强转 true 的 `aside` 字符串（P1，耗尽账号不再被踢出路由）、`auth.maxConcurrency` 与 manifest 对齐为 3（契约 auth 覆盖 manifest）、超时+新鲜拒绝改 429 退避不 shelve（与 D1 同口径）、usage 读 401 自愈重铸、withSession 硬闸真 abort 底层 fetch（不再孤儿持锁）、status 体检显示宿主当前账号、pingModel 200+error 信封不再假阳、authRefresh 拒绝拿邮箱当 refresh token。
 
 MIT.
