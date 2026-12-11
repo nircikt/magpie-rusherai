@@ -248,14 +248,14 @@ export const RusherAIPlugin = async (ctx = {}, options = {}) => {
 
     tool: {
       rusherai_status: {
-        description: "RusherAI 体检：worker 健康、当前登录状态、3 个代表模型的实时可用性、模型清单。",
+        description: "RusherAI 体检：worker 健康、当前登录状态、默认模型（gpt-6-astra）的实时可用性。想看别的一次看两个，用 rusherai_models。",
         args: { type: "object", properties: {}, additionalProperties: false },
         async execute(_args, ctx = {}) {
           return JSON.stringify(await statusInfo({ ...toolCtx(), signal: ctx.abort }))
         },
       },
       rusherai_models: {
-        description: "实测 RusherAI 九个模型此刻哪些能通（每个发一句 ping，返回状态码/耗时/错误原文）。可选 models 指定子集。",
+        description: "实测 RusherAI 模型此刻哪些能通（每个发一句 ping，返回状态码/耗时/上游错误原文）。默认测前两个模型，可用 models 指定子集（一次别超过两个：上游连 404 都要 45 秒）。",
         args: {
           type: "object",
           properties: { models: { type: "array", items: { type: "string" }, description: "要测的模型 id 子集，默认全部九个" } },
