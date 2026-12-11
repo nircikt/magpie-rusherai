@@ -122,6 +122,49 @@ export async function cachedSession({ refreshToken, fetchImpl = fetch, signal })
   return { ...fresh, refreshToken: fresh.refreshToken || refreshToken }
 }
 
+// Drop a cached ID token so the next cachedSession re-mints. A Firestore 401 means the cached token
+// was revoked early (password change / server-side revocation) or the local clock skewed; the refresh
+// token is permanent, so the credential is NOT dead — re-mint once instead of poisoning every isolate
+// until natural expiry (~59 min) (P2-10).
+export function invalidateSession(refreshToken) {
+  const key = sessionKey(refreshToken)
+  const map = loadSessions()
+  if (map[key]) { delete map[key]; saveSessions(map) }
+}
+
+// Usage-card cache, disk-backed for the same per-isolate reason as the ID-token cache: the gateway
+// spawns a fresh isolate per request, so an in-memory Map would never hit (P2-9). Keyed by the same
+// refresh-token hash; stores {until, value}. The TTL is computed at WRITE time (Date.now() inside
+// usageCacheSet) so a slow failure — e.g. the 12 s usage timeout — is not cached already-expired, which
+// a `now` captured before the await would do (P2-8). Success 60 s / failure 5 s are passed by the caller.
+const USAGE_FILE = join(tmpdir(), "magpie-rusherai-usage.v1.json")
+const USAGE_IS_TEST = !!process.env.NODE_TEST_CONTEXT
+let testUsage = {}
+export function __resetUsageCache() { testUsage = {} }
+function loadUsage() {
+  if (USAGE_IS_TEST) return testUsage
+  try { const m = JSON.parse(readFileSync(USAGE_FILE, "utf8")); return m && typeof m === "object" ? m : {} } catch { return {} }
+}
+function saveUsage(map) {
+  if (USAGE_IS_TEST) { testUsage = map; return }
+  try {
+    const tmp = `${USAGE_FILE}.${process.pid}.tmp`
+    writeFileSync(tmp, JSON.stringify(map), { mode: 0o600 })
+    renameSync(tmp, USAGE_FILE)
+  } catch { /* a failed cache write must never break the request */ }
+}
+export function usageCacheGet(refreshToken) {
+  const hit = loadUsage()[sessionKey(refreshToken)]
+  return hit && Number(hit.until) > Date.now() ? hit.value : null
+}
+export function usageCacheSet(refreshToken, value, ttlMs) {
+  const map = loadUsage()
+  const now = Date.now()
+  map[sessionKey(refreshToken)] = { until: now + ttlMs, value }
+  for (const [k, v] of Object.entries(map)) if (Number(v?.until) < now) delete map[k] // prune expired
+  saveUsage(map)
+}
+
 // accounts:lookup fills in the email for a bare refresh-token login (securetoken only returns
 // the uid), so the account card shows an address instead of an opaque uid.
 export async function lookupAccount({ idToken, fetchImpl = fetch, signal }) {

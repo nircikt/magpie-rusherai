@@ -347,3 +347,60 @@ test("stream:true estimates a non-zero completion token count from the produced 
   const final = chunks.at(-1)
   assert.ok(final.usage.completion_tokens > 0, "streaming completion tokens must not be zero")
 })
+
+// ---- third-audit regressions (0.2.5) --------------------------------------------------------
+
+test("stream:true first-frame 429 carries Retry-After, not just the status (P2-3)", async () => {
+  const fetchImpl = fakeFetch([sseRes(sse([{ error: "rate_limit exceeded" }]))])
+  const relay = createRelay({ fetchImpl })
+  const res = await relay("https://x/v1/chat/completions", chatInit({ model: "sol", messages: [{ role: "user", content: "hi" }], stream: true }))
+  assert.equal(res.status, 429)
+  assert.equal(res.headers.get("retry-after"), "2", "a first-frame rate-limit must keep its Retry-After so the gateway does not amplify retries")
+  assert.equal(res.headers.get("x-magpie-sign-in"), "kept")
+})
+
+test("stream:true skips a role-only first frame and reports a later error with its real status (P2-4)", async () => {
+  const fetchImpl = fakeFetch([sseRes(sse([{ choices: [{ delta: { role: "assistant" } }] }, { error: "insufficient_quota: balance exhausted" }]))])
+  const relay = createRelay({ fetchImpl })
+  const res = await relay("https://x/v1/chat/completions", chatInit({ model: "sol", messages: [{ role: "user", content: "hi" }], stream: true }))
+  assert.equal(res.status, 429, "the role-only frame carries no verdict; the later error must surface its real status before headers")
+  assert.ok(!(await res.text()).includes("[DONE]"))
+})
+
+test("stream:true a role-only frame followed by an empty stream is a 502 (P2-4)", async () => {
+  const fetchImpl = fakeFetch([sseRes(sse([{ choices: [{ delta: { role: "assistant" } }] }]))])
+  const relay = createRelay({ fetchImpl })
+  const res = await relay("https://x/v1/chat/completions", chatInit({ model: "sol", messages: [{ role: "user", content: "hi" }], stream: true }))
+  assert.equal(res.status, 502)
+})
+
+test("stream:true a socket reset during the first-frame peek is a 502+kept, not a bare throw (P2-1)", async () => {
+  const body = new ReadableStream({ start(c) { c.error(new Error("socket reset")) } })
+  const fetchImpl = fakeFetch([() => new Response(body, { status: 200, headers: { "content-type": "text/event-stream" } })])
+  const relay = createRelay({ fetchImpl })
+  const res = await relay("https://x/v1/chat/completions", chatInit({ model: "sol", messages: [{ role: "user", content: "hi" }], stream: true }))
+  assert.equal(res.status, 502)
+  assert.equal(res.headers.get("x-magpie-sign-in"), "kept")
+})
+
+test("non-stream body truncated by the budget is marked finish_reason:length, not stop (P2-6)", async () => {
+  const body = new ReadableStream({ start(c) { c.enqueue(new TextEncoder().encode(sse([{ choices: [{ delta: { content: "partial" } }] }]))); /* never closes */ } })
+  const fetchImpl = fakeFetch([() => new Response(body, { status: 200, headers: { "content-type": "text/event-stream" } })])
+  const relay = createRelay({ fetchImpl, options: { deadline: 1500, race: 1, rounds: 1, grace: 0 } })
+  const res = await relay("https://x/v1/chat/completions", chatInit({ model: "sol", messages: [{ role: "user", content: "hi" }], stream: false }))
+  assert.equal(res.status, 200)
+  const obj = await res.json()
+  assert.equal(obj.choices[0].finish_reason, "length", "a budget-truncated answer must not look complete")
+  assert.equal(obj.truncated, true)
+  assert.match(obj.choices[0].message.content, /partial/)
+})
+
+test("a fast transport failure does not start a grace window that kills a slower sibling 200 (P2-15)", async () => {
+  const fetchImpl = fakeFetch([
+    () => { throw new Error("ECONNREFUSED") },
+    () => new Promise((r) => setTimeout(() => r(new Response(JSON.stringify({ content: "slow win" }), { status: 200, headers: { "content-type": "application/json" } })), 300)),
+  ])
+  const relay = createRelay({ fetchImpl, options: { race: 2, rounds: 1, grace: 100, deadline: 5000 } })
+  const res = await relay("https://x/v1/chat/completions", chatInit({ model: "sol", messages: [{ role: "user", content: "hi" }], stream: false }))
+  assert.equal(res.status, 200, "the healthy sibling 200 must survive; a status-0 transport error must not trigger early grace abort")
+})

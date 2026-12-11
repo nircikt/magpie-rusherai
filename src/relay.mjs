@@ -200,7 +200,10 @@ async function raceUpstream({ fetchImpl, upstreamBody, signal, extraHeaders, wid
     } catch (error) {
       const out = { status: 0, error }
       settledResults.push(out)
-      releaseFirst()
+      // A transport failure (status 0) does NOT start the grace window: grace exists because a real
+      // refusal is slow (14-61 s) so siblings have had ample time; a fast connection reset must not
+      // prematurely abort a healthy sibling whose 200 lands ~4 s in (P2-15). allDone still ends the
+      // round when every attempt fails this way.
       return out
     }
   }
@@ -458,7 +461,21 @@ export function createRelay({ fetchImpl, options = {}, state }) {
 
     // Non-SSE upstream (stream:false → worker answers {"content":…}): aggregate or synthesize.
     if (!contentType.includes("text/event-stream")) {
-      const text = await res.text().catch(() => "")
+      // P2-5: a 200 JSON body (often a hidden error envelope / CF challenge page) can drip or hang.
+      // The race budget only covered TTFB and the winner's fetch controller is already unlinked, so
+      // res.text() needs its own budget gate or it hangs until the host kills the process.
+      const textPromise = res.text()
+      textPromise.catch(() => { /* late rejection after the gate won */ })
+      let bodyTimer
+      let bodyTimedOut = false
+      const text = await Promise.race([
+        textPromise,
+        new Promise((resolve) => {
+          bodyTimer = setTimeout(() => { bodyTimedOut = true; res.body?.cancel?.().catch?.(() => {}); resolve("") }, Math.max(1_000, deadlineAt - Date.now()))
+        }),
+      ])
+      clearTimeout(bodyTimer)
+      if (bodyTimedOut) return errorResponseOf(new ApiError(504, CODES_TIMEOUT, "上游正文读取超时"))
       let payload
       try { payload = JSON.parse(text) } catch { payload = { content: text } }
       const content = extractText(payload) || (typeof payload?.content === "string" ? payload.content : "")
@@ -479,11 +496,12 @@ export function createRelay({ fetchImpl, options = {}, state }) {
       let content = ""
       let usage = null
       let errRes = null
+      let truncated = false
       // The race budget covers TTFB; aggregating the whole body for a non-stream answer must also
       // stay inside the turn budget, or a slow drip could outlive the host probe window (P2-4).
       const bodyCtrl = new AbortController()
       const bodySignal = init?.signal ? AbortSignal.any([init.signal, bodyCtrl.signal]) : bodyCtrl.signal
-      const bodyTimer = setTimeout(() => bodyCtrl.abort(new Error("body budget")), Math.max(1_000, deadlineAt - Date.now()))
+      const bodyTimer = setTimeout(() => { truncated = true; bodyCtrl.abort(new Error("body budget")) }, Math.max(1_000, deadlineAt - Date.now()))
       try {
         for await (const payload of sseEvents(res, bodySignal)) {
           let obj
@@ -496,36 +514,64 @@ export function createRelay({ fetchImpl, options = {}, state }) {
           const errText = typeof obj?.error === "string" ? obj.error : obj?.error?.message
           if (errText) { errRes = errorResponseOf(upstreamError(200, obj)); break }
         }
-      } catch { /* body budget / abort: fall through with whatever content arrived */ }
-      finally { clearTimeout(bodyTimer) }
+      } catch (error) {
+        // P2-6: a caller cancellation is not a partial answer — propagate it. A body-budget or
+        // upstream reset keeps whatever arrived but must be marked truncated, not "stop".
+        if (init?.signal?.aborted) throw error
+        truncated = true
+      } finally { clearTimeout(bodyTimer) }
       if (errRes) return errRes
       if (!content) return errorResponseOf(new ApiError(502, "upstream_error", "上游流为空"))
-      return openAiJson({ id, model, content, usage: usage ?? estimateUsage(upstreamBody.messages, content), created })
+      return openAiJson({ id, model, content, usage: usage ?? estimateUsage(upstreamBody.messages, content), created, finishReason: truncated ? "length" : "stop", truncated })
     }
 
-    // Streaming: peek the FIRST real data frame before committing to a 200 SSE response. An error
-    // envelope or an empty stream is then reported with its real status code while headers are still
-    // unsent (parity with the non-stream path; the old code sent 200 + error + [DONE], which strict
-    // consumers reject and lenient ones swallow as a successful empty answer — A1 variant).
-    const events = sseEvents(res, init?.signal)
+    // Streaming: peek the FIRST informative data frame before committing to a 200 SSE response. An
+    // error envelope or an empty stream is then reported with its real status code while headers are
+    // still unsent (parity with the non-stream path; the old code sent 200 + error + [DONE], which
+    // strict consumers reject and lenient ones swallow as a successful empty answer — A1 variant).
+    // The peek is bounded (P2-2): a 200 header followed by keepalive-only bytes must not drag to the
+    // 120 s idle watchdog and outlive the host probe window. Frames carrying neither text nor error
+    // (role-only / usage-only) are skipped (P2-4) so a later error/empty stream keeps its real status.
+    const peekCtrl = new AbortController()
+    const peekSignal = init?.signal ? AbortSignal.any([init.signal, peekCtrl.signal]) : peekCtrl.signal
+    const events = sseEvents(res, peekSignal)
+    const peekBudget = Math.min(Math.max(1_000, deadlineAt - Date.now()), 10_000)
+    let peekTimedOut = false
+    let peekTimer = setTimeout(() => { peekTimedOut = true; peekCtrl.abort(new Error("peek budget")) }, peekBudget)
     let firstObj = null
-    while (true) {
-      const { value, done } = await events.next()
-      if (done) break
-      try { firstObj = JSON.parse(value) } catch { continue }
-      break
+    try {
+      while (true) {
+        const { value, done } = await events.next()
+        if (done) break
+        let obj
+        try { obj = JSON.parse(value) } catch { continue }
+        const errText = typeof obj?.error === "string" ? obj.error : obj?.error?.message
+        if (!extractText(obj) && !errText) continue // no verdict yet — keep peeking
+        firstObj = obj
+        break
+      }
+    } catch (error) {
+      // P2-1: a socket reset / idle timeout / abort during the peek must surface as a real HTTP
+      // error with the kept header, not a bare throw out of loader.fetch (the non-stream path has
+      // this catch; the peek used to lack it).
+      clearTimeout(peekTimer)
+      await events.return?.().catch?.(() => {})
+      if (init?.signal?.aborted) throw error
+      if (peekTimedOut) return errorResponseOf(new ApiError(504, CODES_TIMEOUT, "上游首帧超时（只有 keepalive，无正文）"))
+      return errorResponseOf(asApiError(502, error))
     }
+    clearTimeout(peekTimer)
     if (!firstObj) {
       await events.return?.().catch?.(() => {})
       return errorResponseOf(new ApiError(502, "upstream_error", "上游流没有返回任何内容"))
     }
     if (!extractText(firstObj)) {
       const errText = typeof firstObj?.error === "string" ? firstObj.error : firstObj?.error?.message
-      if (errText) {
-        await events.return?.().catch?.(() => {})
-        const e = upstreamError(200, firstObj)
-        return errorResponseOf(new ApiError(e.status, e.code, errText))
-      }
+      await events.return?.().catch?.(() => {})
+      const e = upstreamError(200, firstObj)
+      // P2-3: carry retryAfter through so a first-frame 429 still emits Retry-After (the gateway
+      // would otherwise exponentially retry an exhausted pool).
+      return errorResponseOf(new ApiError(e.status, e.code, errText, { retryAfter: e.retryAfter }))
     }
 
     const stream = new ReadableStream({
@@ -598,11 +644,12 @@ export function estimateUsage(messages, content) {
   return { prompt_tokens: prompt, completion_tokens: completion, total_tokens: prompt + completion }
 }
 
-function openAiJson({ id, model, content, usage, created }) {
+function openAiJson({ id, model, content, usage, created, finishReason = "stop", truncated = false }) {
   return new Response(JSON.stringify({
     id, object: "chat.completion", created, model,
-    choices: [{ index: 0, message: { role: "assistant", content }, finish_reason: "stop" }],
+    choices: [{ index: 0, message: { role: "assistant", content }, finish_reason: finishReason }],
     usage,
+    ...(truncated ? { truncated: true } : {}),
   }), { status: 200, headers: { "content-type": "application/json" } })
 }
 

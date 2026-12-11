@@ -3,10 +3,10 @@ import assert from "node:assert/strict"
 import { mkdtempSync, writeFileSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
 import path from "node:path"
-import { checkinInfo, balanceInfo, referralInfo, loadAccount } from "../src/tools.mjs"
-import { summarizeProfile, makeReferralCode, toFirestore, fromFirestore, commit, runQuery, cachedSession, __resetSessionCache, WEEK_MS, WEEKLY_TOKENS } from "../src/firebase.mjs"
+import { checkinInfo, balanceInfo, referralInfo, loadAccount, pingModel } from "../src/tools.mjs"
+import { summarizeProfile, makeReferralCode, toFirestore, fromFirestore, commit, runQuery, cachedSession, invalidateSession, __resetSessionCache, usageCacheGet, usageCacheSet, __resetUsageCache, WEEK_MS, WEEKLY_TOKENS } from "../src/firebase.mjs"
 
-beforeEach(() => { __resetSessionCache() })
+beforeEach(() => { __resetSessionCache(); __resetUsageCache() })
 
 const UID = "uid-test-1"
 
@@ -287,4 +287,122 @@ test("runQuery still accepts a compact array and an NDJSON fallback", async () =
   assert.equal((await runQuery({ collection: "referrals", field: "referrerUid", value: UID, idToken: "ID", fetchImpl: compact }))[0].newUserUid, "u3")
   const ndjson = async () => new Response(JSON.stringify({ document: doc }) + "\n", { status: 200 })
   assert.equal((await runQuery({ collection: "referrals", field: "referrerUid", value: UID, idToken: "ID", fetchImpl: ndjson }))[0].newUserUid, "u3")
+})
+
+// ---- third-audit regressions (0.2.5) --------------------------------------------------------
+
+const tokenResponse = () => new Response(JSON.stringify({ id_token: "ID-TOKEN", refresh_token: "REFRESH-TOKEN-VALUE", user_id: UID, expires_in: "3600" }), { status: 200, headers: { "content-type": "application/json" } })
+
+test("redeem rejects a code that conflicts with an existing ledger's inviter, never re-binds (P1-B)", async () => {
+  const dir = accountDir()
+  const calls = []
+  const fetchImpl = async (url, init = {}) => {
+    const method = String(init.method ?? "GET").toUpperCase()
+    calls.push({ url, method })
+    if (url.includes("securetoken")) return tokenResponse()
+    if (url.includes(`referrals/${UID}`) && method === "GET") return new Response(JSON.stringify({ fields: toFirestore({ referrerUid: "inviter-A", referrerCode: "RUSHAAA111", newUserUid: UID }) }), { status: 200 })
+    if (url.includes("referralCodes/") && method === "GET") return new Response(JSON.stringify({ fields: toFirestore({ uid: "inviter-B", displayName: "Bob" }) }), { status: 200 })
+    if (url.includes(`users/${UID}`) && method === "GET") return new Response(JSON.stringify({ fields: toFirestore(baseProfile()) }), { status: 200 })
+    if (method === "PATCH") return new Response(JSON.stringify({ fields: toFirestore({ ok: true }) }), { status: 200 })
+    return new Response("{}", { status: 404 })
+  }
+  await assert.rejects(() => referralInfo({ code: "RUSHBBB222", directory: dir, fetchImpl }), /不能改绑/)
+  assert.equal(calls.some((c) => c.method === "PATCH" && c.url.includes(`users/${UID}`) && c.url.includes("referredBy")), false, "must not bind a different inviter than the permanent ledger records")
+  rmSync(dir, { recursive: true, force: true })
+})
+
+test("redeem treats a 403 on the ledger read as an error, not 'absent' (P2-13)", async () => {
+  const dir = accountDir()
+  const calls = []
+  const fetchImpl = async (url, init = {}) => {
+    const method = String(init.method ?? "GET").toUpperCase()
+    calls.push({ url, method })
+    if (url.includes("securetoken")) return tokenResponse()
+    if (url.includes(`referrals/${UID}`) && method === "GET") return new Response(JSON.stringify({ error: { message: "forbidden" } }), { status: 403 })
+    if (url.includes("referralCodes/") && method === "GET") return new Response(JSON.stringify({ fields: toFirestore({ uid: "inviter-B", displayName: "Bob" }) }), { status: 200 })
+    if (url.includes(`users/${UID}`) && method === "GET") return new Response(JSON.stringify({ fields: toFirestore(baseProfile()) }), { status: 200 })
+    if (method === "PATCH") return new Response(JSON.stringify({ fields: toFirestore({ ok: true }) }), { status: 200 })
+    return new Response("{}", { status: 404 })
+  }
+  await assert.rejects(() => referralInfo({ code: "RUSHBBB222", directory: dir, fetchImpl }), /forbidden/)
+  assert.equal(calls.some((c) => c.method === "PATCH" && c.url.includes(`referrals/${UID}`)), false, "must not PATCH a create-only ledger it failed to read")
+  rmSync(dir, { recursive: true, force: true })
+})
+
+test("invalidateSession forces a re-mint on the next cachedSession (P2-10)", async () => {
+  const fetchImpl = tokenFake("3600")
+  await cachedSession({ refreshToken: "REFRESH-TOKEN-VALUE", fetchImpl })
+  invalidateSession("REFRESH-TOKEN-VALUE")
+  await cachedSession({ refreshToken: "REFRESH-TOKEN-VALUE", fetchImpl })
+  assert.equal(fetchImpl.calls.length, 2, "after invalidation the cache must miss and re-mint")
+})
+
+test("a Firestore 401 re-mints once and retries the operation (P2-10)", async () => {
+  const dir = accountDir()
+  let userGets = 0
+  const fetchImpl = async (url, init = {}) => {
+    const method = String(init.method ?? "GET").toUpperCase()
+    if (url.includes("securetoken")) return tokenResponse()
+    if (url.includes(`users/${UID}`) && method === "GET") {
+      userGets++
+      if (userGets === 1) return new Response(JSON.stringify({ error: { message: "invalid_token" } }), { status: 401 })
+      return new Response(JSON.stringify({ fields: toFirestore(baseProfile()) }), { status: 200 })
+    }
+    if (method === "PATCH") return new Response(JSON.stringify({ fields: toFirestore({ ok: true }) }), { status: 200 })
+    return new Response("{}", { status: 404 })
+  }
+  const result = await checkinInfo({ directory: dir, fetchImpl })
+  assert.equal(result.outcome, "already")
+  assert.ok(userGets >= 2, "must retry the read after dropping the poisoned token and re-minting")
+  rmSync(dir, { recursive: true, force: true })
+})
+
+test("concurrent claims do not double-credit: the cross-isolate lock + fresh re-read serializes them (P2-14)", async () => {
+  const dir = accountDir()
+  const current = baseProfile({ claimedRefs: [], bonusTokens: 0, referralCount: 0 })
+  const fetchImpl = async (url, init = {}) => {
+    const method = String(init.method ?? "GET").toUpperCase()
+    if (url.includes("securetoken")) return tokenResponse()
+    if (url.includes(":commit")) {
+      const w = JSON.parse(init.body).writes.find((x) => x.transform)
+      for (const t of w.transform.fieldTransforms) {
+        if (t.increment) current[t.fieldPath] = (current[t.fieldPath] ?? 0) + Number(t.increment.integerValue)
+        if (t.appendMissingElements) { const arr = current[t.fieldPath] ?? []; for (const v of t.appendMissingElements.values) if (!arr.includes(v.stringValue)) arr.push(v.stringValue); current[t.fieldPath] = arr }
+      }
+      return new Response(JSON.stringify({ commitTime: "x" }), { status: 200 })
+    }
+    if (url.includes(":runQuery")) return new Response(JSON.stringify([{ document: { fields: toFirestore({ referrerUid: UID, newUserUid: "invitee-1", newUserName: "Bob", createdAt: 1 }) } }]), { status: 200 })
+    if (url.includes(`users/${UID}`) && method === "GET") return new Response(JSON.stringify({ fields: toFirestore(current) }), { status: 200 })
+    if (method === "PATCH") return new Response(JSON.stringify({ fields: toFirestore({ ok: true }) }), { status: 200 })
+    return new Response("{}", { status: 404 })
+  }
+  const [a, b] = await Promise.all([
+    referralInfo({ action: "claim", directory: dir, fetchImpl }),
+    referralInfo({ action: "claim", directory: dir, fetchImpl }),
+  ])
+  assert.equal(a.claimed + b.claimed, 1, "exactly one claim credits; the other sees the invitee already claimed")
+  assert.equal(current.bonusTokens, 5_000_000, "no double increment under concurrency")
+  rmSync(dir, { recursive: true, force: true })
+})
+
+test("usage cache TTL is taken at write time, so a slow failure is cached fresh (P2-8)", () => {
+  usageCacheSet("RT-SLOW", { error: "usage timeout", windows: [] }, 5_000)
+  assert.deepEqual(usageCacheGet("RT-SLOW"), { error: "usage timeout", windows: [] }, "a failure written after a 12 s await must still be live, not pre-expired")
+})
+
+test("usage cache is keyed by credential and honours expiry (P2-9)", () => {
+  usageCacheSet("ACCT-A", { v: 1 }, 60_000)
+  usageCacheSet("ACCT-B", { v: 2 }, 60_000)
+  assert.equal(usageCacheGet("ACCT-A").v, 1)
+  assert.equal(usageCacheGet("ACCT-B").v, 2)
+  usageCacheSet("ACCT-C", { v: 3 }, -1)
+  assert.equal(usageCacheGet("ACCT-C"), null, "an expired entry must miss")
+})
+
+test("pingModel returns a timeout result even when fetchImpl swallows AbortSignal (P2-11)", async () => {
+  const fetchImpl = () => new Promise(() => {}) // never settles, ignores the signal — the host trap
+  const r = await pingModel("sol", { fetchImpl, timeoutMs: 300 })
+  assert.equal(r.ok, false)
+  assert.equal(r.status, 0)
+  assert.match(r.error, /timeout/, "the hard race must settle the probe inside the deadline instead of hanging")
 })

@@ -18,7 +18,7 @@
 import { createRequire } from "node:module"
 import { BASE, CHAT_ENDPOINT, DEFAULT_MODEL, ICON, MODEL_IDS, PROVIDER, PROVIDER_NAME, SITE_ORIGIN, WORKER_ORIGIN, modelsForConfig, modelsForProvider } from "./src/provider.mjs"
 import { createRelay, USER_AGENT } from "./src/relay.mjs"
-import { WEEKLY_TOKENS, WEEK_MS, authRefresh, cachedSession, signInWithPassword, signUpWithPassword, lookupAccount, summarizeProfile, refreshSession } from "./src/firebase.mjs"
+import { WEEKLY_TOKENS, WEEK_MS, authRefresh, cachedSession, signInWithPassword, signUpWithPassword, lookupAccount, summarizeProfile, refreshSession, usageCacheGet, usageCacheSet } from "./src/firebase.mjs"
 import { balanceInfo, checkinInfo, ensureProfile, modelsInfo, referralInfo, saveAccount, statusInfo } from "./src/tools.mjs"
 
 const VERSION = createRequire(import.meta.url)("./package.json").version
@@ -42,8 +42,8 @@ export const RusherAIPlugin = async (ctx = {}, options = {}) => {
   }
   const relay = createRelay({ fetchImpl, options: relayOptions })
   const toolCtx = (extra = {}) => ({ fetchImpl, directory: ctx?.directory ?? "", ...extra })
-  // usage() cache keyed by credential identity (contract §4): success 60 s, failure 5 s.
-  const usageCache = new Map()
+  // usage() cache is disk-backed (firebase.usageCacheGet/Set): the gateway spawns a fresh isolate per
+  // request, so a closure Map would never hit (P2-9). Success 60 s / failure 5 s, TTL taken at write.
 
   const loginWithPassword = async ({ email, password, signUp = false }) => {
     const mail = String(email ?? "").trim()
@@ -219,26 +219,12 @@ export const RusherAIPlugin = async (ctx = {}, options = {}) => {
 
       async loader(getAuth) {
         const base = { baseURL: BASE, headers: { "user-agent": USER_AGENT } }
-        let auth = null
-        try { auth = await getAuth() } catch { auth = null }
-        const key = authRefresh(auth)
-        // Anonymous is a first-class route here: the chat endpoint takes no credentials.
-        if (!key || key === "anonymous") return { ...base, fetch: relay }
-        // Logged in: still no bearer needed by /api/chat, but sending the ID token keeps the
-        // request inside the account the site would have used.
-        return {
-          ...base,
-          fetch: async (input, init) => {
-            try {
-              const fresh = await cachedSession({ refreshToken: key, fetchImpl })
-              const headers = new Headers(init?.headers ?? {})
-              headers.set("authorization", `Bearer ${fresh.idToken}`)
-              return relay(input, { ...init, headers })
-            } catch {
-              return relay(input, init)
-            }
-          },
-        }
+        // The chat endpoint is anonymous: /api/chat takes no credentials and the relay builds its
+        // own upstream headers (it never reads init.headers). Minting an ID token here would be
+        // wasted latency (~300 ms on a cache miss) for a header the worker ignores, and a securetoken
+        // black hole could hang the chat request. Logged-in and anonymous chat use the same relay;
+        // the credential is used by tools/usage only (P2-7 / P2-12).
+        return { ...base, fetch: relay }
       },
 
       async usage(getAuth, _provider, opts = {}) {
@@ -249,10 +235,10 @@ export const RusherAIPlugin = async (ctx = {}, options = {}) => {
           return { plan: "RusherAI 匿名（无额度卡片）", windows: [] }
         }
         // Cache by credential identity: success 60 s, failure 5 s (contract §4/P4.3) so routing
-        // does not hammer Firebase with refresh+getDoc on every model probe.
-        const now = Date.now()
-        const cached = usageCache.get(refresh)
-        if (cached && now < cached.until) return cached.value
+        // does not hammer Firebase with refresh+getDoc on every model probe. Disk-backed across
+        // isolates; the TTL is taken at write time so a 12 s timeout failure is not cached expired.
+        const cached = usageCacheGet(refresh)
+        if (cached) return cached
         const signal = opts?.signal
         let timer
         try {
@@ -268,11 +254,11 @@ export const RusherAIPlugin = async (ctx = {}, options = {}) => {
             })(),
             new Promise((_, reject) => { timer = setTimeout(() => reject(new Error("usage timeout")), USAGE_TIMEOUT_MS) }),
           ])
-          usageCache.set(refresh, { until: now + 60_000, value })
+          usageCacheSet(refresh, value, 60_000)
           return value
         } catch (error) {
           const value = { error: String(error?.message ?? error), windows: [], signIn: "kept" }
-          usageCache.set(refresh, { until: now + 5_000, value })
+          usageCacheSet(refresh, value, 5_000)
           return value
         } finally {
           clearTimeout(timer)

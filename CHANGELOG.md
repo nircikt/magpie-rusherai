@@ -1,12 +1,30 @@
 # Changelog
 
+## 0.2.5 — 2026-12-11
+
+第三轮全面自检（独立 fresh-eyes 审计 + 逐路径复核 + 网关实测）后的正确性与健壮性修复：
+
+- **redeem 换码重试/并发防分叉（P1）**：`ledger="exists"` 路径此前只判流水存在、不校验既有流水的邀请人。首次兑换 A 流水写成功但绑定失败后换码 B 重试（或两码并发），会把 `referredBy` 绑成 B 而流水仍记 A——错误邀请人 A 凭流水领走 5M、B 名下无流水永远领不到，create-only 流水不可改写故分叉永久。改为：既有流水 `referrerUid` 与本次邀请人不一致时抛 `invalid_request`（不能改绑），仅同邀请人重试才幂等放行。
+- **redeem 存在性仅 404 当 absent（P2-13）**：`getDoc(referrals/{uid}).catch(()=>null)` 把 403/5xx/网络错一律当「不存在」，会对已存在的 create-only 流水发 PATCH 被规则拒、永远报「可重试」却重试无门。`getDoc` 本已区分 404→null，去掉外层吞错 catch，非 404 原样上抛。
+- **流式预读健壮化（P2-1/2/3/4）**：① 预读首帧期间 socket 复位/空闲超时/abort 此前以**裸 Error** 抛出 `loader.fetch`（无状态码、无 kept 头），现包 try/catch 归一为 `errorResponseOf`（调用方取消原样重抛）；② 预读加 `min(剩余预算,10s)` 上限，200 头后只发 keepalive 的慢首帧不再拖到 120 s 空闲看门狗、超宿主探针窗口，到点回 504+kept；③ 首帧错误重新包装时**保留 `retryAfter`**（旧代码丢字段致首帧 429 无 Retry-After，网关指数重试放大）；④ 预读**跳过无正文且无错误的帧**（role-only/usage-only），不再停在无信息帧上提交 200 而放弃后续错误/空流的真实状态码。
+- **非 SSE JSON 正文预算闸（P2-5）**：`stream:false` 上游回 200+application/json（多藏错误信封/CF 挑战页）时 `res.text()` 无 signal/计时器、胜者 fetch 控制器已 unlink，慢滴或挂死会永久挂起。改为 `Promise.race([res.text(), 预算闸])`，到点 cancel body 回 504。
+- **截断回答语义（P2-6）**：非流式正文聚合到点 abort 的半截回答此前恒 `finish_reason:"stop"`（与完整回答不可区分，agent 会当完整继续行动）。改为截断时 `finish_reason:"length"` + 顶层 `truncated:true`；调用方主动取消重抛而非吞成 200 部分正文。
+- **登录聊天去掉无谓铸币（P2-7/12）**：loader 登录分支此前铸 idToken 并设 Authorization 头，但 relay 自建上游头、从不读 `init.headers`，头到不了上游——纯死代码 + 误导注释 + 缓存未命中白付 ~300 ms，且 securetoken 黑洞可挂死聊天。聊天端点本匿名，登录/匿名统一走 relay；凭据仅供工具/usage。
+- **usage 缓存落盘 + TTL 现取（P2-8/9）**：usage 缓存此前是闭包 Map，网关每请求新 isolate 下永不命中（与 0.2.3 负缓存落盘同根因）；且失败 TTL 用 await 前的 `now` 计算，12 s 超时失败落缓存即已过期、最贵的失败恰永不命中。改为按 refresh 哈希键控的**落盘** usage 缓存（原子 rename、0600、过期剪枝），TTL 在**写入时** `Date.now()` 现取（成功 60 s/失败 5 s）。
+- **idToken 401 失效回路（P2-10）**：被吊销（改密/Firebase 侧）或时钟回拨的坏 idToken 此前毒化全机最长 ~59 min（无 invalidate 路径）。新增 `invalidateSession`；工具层 `withSession` 包裹 Firestore 操作，遇 401 删缓存重铸**一次**再重试（refresh token 永久，401≠凭据死亡）。checkin/balance/referral 三入口统一接入。
+- **探测硬超时（P2-11）**：`pingModel`/`statusInfo` 健康探测此前只靠 AbortSignal，宿主吞信号时慢上游（404 最长 61 s）挂过 55 s 工具时限、`mapLimit` 的 Promise.all 挂死交白卷。改为 `Promise.race([fetch, 硬计时器])` 到点返回 `{ok:false,status:0,error:"probe timeout"}`；健康 fetch 加 6 s 闸。
+- **claim 跨 isolate 防双领（P2-14）**：0.2.4 的原子 increment 解决「丢更新」但未解决「重复领」——两个并发 claim 都读到 `claimedRefs=[]` 会各自 +5M（appendMissingElements 只去重数组不去重 increment）。新增按 uid 的 **O_EXCL 锁文件**（15 s 过期回收防崩溃死锁）串行化「锁内重读档案 + commit」，本机并发不再双领；站点 web UI 跨客户端并发仍需服务端前置条件（规则不允许），故为收窄而非根治。CHANGELOG 0.2.4 的「不再双领」措辞同步修正。
+- **grace 仅对真实上游状态启动（P2-15）**：传输层秒级失败（status 0）此前也启动 3 s grace，会误杀 ~4 s 才到的健康兄弟 200。grace 的设计依据是「真实拒绝要 14-61 s、兄弟已有充分时间」，传输错误不满足该前提。改为 status-0 失败不启动 grace（全传输失败仍由 allDone 收尾）。
+- **模型路由复核（排除误报）**：曾疑 relay 不剥 `rusherai/` 前缀致非默认模型回落默认。**网关实测**（临时调试日志 + 本地路径安装）：网关转发给 provider fetch 的 `req.model` 已是裸 id（`"sol"`），relay 解析正确——非 bug，未改路由逻辑。
+- 测试 60 → **74**（新增：redeem 流水冲突拒绑/403 不当 absent、invalidateSession 重铸、Firestore 401 重铸重试、claim 并发不双领、usage 缓存 TTL 现取/按号隔离/过期、pingModel 吞信号硬超时、流式首帧 429 带 Retry-After、role-only 首帧跳过/空流 502、预读 socket 复位 502+kept、非流式截断 finish_reason:length、传输失败不误启 grace）；自检 **243** 项通过。
+
 ## 0.2.4 — 2026-12-11
 
 第二轮全面自检（独立 fresh-eyes 审计 + 真实 API 活验）后的正确性与效率修复：
 
 - **邀请流水解析根治（P1，BUG #224）**：`runQuery` 此前按 NDJSON 逐行 `split("\n")+JSON.parse`，但真实 Firestore REST `:runQuery` 是服务端流式 RPC 转码成的 **JSON 数组**（通常 pretty-print）。逐行解析对真实响应必抛异常 → 双层 catch 静默返回 `[]`，使 `balance` 的 invites/invitees 恒 0、`action=claim` 恒回「名下还没有邀请流水」、`info` 的 pendingClaim 恒 0——邀请功能对真实 API **静默全废**，而旧测试 fake 恰按 NDJSON 造数据把 bug 固化。改为整体 `JSON.parse`（数组直接用，NDJSON 仅作回退）。**真实生产活验**：runQuery HTTP 200 响应以 `[{` 开头，新解析得 **8 条真实邀请记录**，旧 NDJSON 解析得 **0 行**；测试 fake 同步改为真实数组格式 + 新增数组/NDJSON 双格式用例。
 - **流式错误/空流不再伪装成功（P1）**：`stream:true` 时旧代码先构造 `Response(200, SSE)`，`start()` 里才发现错误信封/空流，只能补发 error 事件**且仍发 `[DONE]`**——严格消费者按 schema 拒收、宽松消费者见 `[DONE]` 判成功（A1 变体，错误被当成功的空回答）。改为**预读首个真实 data 帧**：首帧即错误信封或流为空时，在 200 头尚未发出前按**真实状态码**返回 `errorResponseOf`（与非流式路径一致）；已有正文后的中途错误发 error 事件但**不发 `[DONE]`**（异常收尾不伪装完成）。
-- **claim 原子化（P2-7）**：邀请奖励领取从「读 bonusTokens/claimedRefs → 回写绝对值」改为单次 `:commit` 原子 `increment(bonusTokens/referralCount)` + `appendMissingElements(claimedRefs)`（REST arrayUnion），并发领取或与站点端 increment 交错不再丢更新/双领。`commit()` 扩展支持 appendMissingElements 展开；不带 currentDocument 前置条件（本项目规则拒 readWrite 事务，但盲原子 commit 允许）。**真实 API 活验**：该 commit 形式 HTTP 200，transformResults `[{integerValue:"0"},{nullValue:null}]`。
+- **claim 原子化（P2-7）**：邀请奖励领取从「读 bonusTokens/claimedRefs → 回写绝对值」改为单次 `:commit` 原子 `increment(bonusTokens/referralCount)` + `appendMissingElements(claimedRefs)`（REST arrayUnion），并发领取或与站点端 increment 交错不再丢更新（原子 increment 防丢更新；并发「重复领」的收窄见 0.2.5 跨 isolate 锁）。`commit()` 扩展支持 appendMissingElements 展开；不带 currentDocument 前置条件（本项目规则拒 readWrite 事务，但盲原子 commit 允许）。**真实 API 活验**：该 commit 形式 HTTP 200，transformResults `[{integerValue:"0"},{nullValue:null}]`。
 - **redeem 先写流水再绑定（P2-8）**：旧代码先绑 `referredBy` 后写 create-only 流水，流水失败则绑定永久生效、邀请人无流水可领且被邀请人无法重绑。改为先写 `referrals/{uid}`（按 uid 幂等、可重试；已存在则跳过），成功后才绑 `referredBy`；流水失败抛错且**不绑定**，可重试。
 - **登录态 idToken 落盘缓存（效率）**：refresh token 永久，但每请求现铸 idToken 要一次 securetoken 往返（~300 ms），网关每请求新 isolate 使内存缓存永不命中。新增按 refresh token 哈希键控的**落盘 idToken 缓存**（1 h 寿命、60 s 安全缓冲、原子 rename、0600），loader 与工具 `sessionOf` 共用，使登录用户的冷却快路径也回到 ~0.05 s。usage 钩子改用该缓存。
 - **usage 整段超时 + 省重复读档（P2-5/P2-6）**：12 s 预算此前只包 refreshSession，ensureProfile/getDoc 网络黑洞可无限挂；改为整段 race。并复用 ensureProfile 返回的档案，省掉对同一 `users/{uid}` 的第二次 getDoc。

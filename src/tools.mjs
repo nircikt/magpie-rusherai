@@ -6,12 +6,12 @@
 // Contract reminders: `execute(args, ctx)` returns a plain JSON-serialisable object (the host
 // serialises it; never return a JSON string), must pass ctx.abort through, and must never invent
 // a "claimed" result when nothing was actually credited.
-import { existsSync, readFileSync, writeFileSync, mkdirSync } from "node:fs"
+import { existsSync, readFileSync, writeFileSync, mkdirSync, statSync, unlinkSync } from "node:fs"
 import path from "node:path"
 import os from "node:os"
 import {
   WEEK_MS, WEEKLY_TOKENS, REFERRAL_BONUS,
-  authRefresh, cachedSession, commit, getDoc, idTokenFrom, initialProfile, makeReferralCode,
+  authRefresh, cachedSession, commit, getDoc, idTokenFrom, initialProfile, invalidateSession, makeReferralCode,
   patchDoc, refreshSession, runQuery, summarizeProfile, toFirestore,
 } from "./firebase.mjs"
 import { CHAT_ENDPOINT, MODEL_IDS, SITE_ORIGIN, WORKER_ORIGIN, isKnownModel } from "./provider.mjs"
@@ -80,13 +80,34 @@ async function sessionOf(ctx) {
   return { idToken: fresh.idToken, uid: fresh.uid || account.uid, email: account.email ?? "" }
 }
 
+// P2-10: run a Firestore operation under a minted session; on a 401 (cached ID token revoked early or
+// clock skew) drop the cached token and re-mint ONCE, then retry. The refresh token is permanent, so a
+// 401 is not credential death. Reads/ledger writes before any credit are idempotent to retry.
+async function withSession(ctx, op) {
+  const account = requireAccount(ctx)
+  const refreshToken = authRefresh(account)
+  let session = await sessionOf(ctx)
+  try {
+    return await op(session)
+  } catch (error) {
+    if (error?.status !== 401) throw error
+    invalidateSession(refreshToken)
+    session = await sessionOf(ctx)
+    return await op(session)
+  }
+}
+
 // ---- chat availability --------------------------------------------------------------------
 
 export async function pingModel(model, { fetchImpl = fetch, signal, timeoutMs = 90_000 } = {}) {
   const started = Date.now()
   const abort = AbortSignal.timeout(timeoutMs)
   const combined = signal ? AbortSignal.any([signal, abort]) : abort
-  try {
+  // The host fetch can swallow AbortSignal (recon), so a slow refusal would otherwise hang past the
+  // tool deadline. Race the whole probe against a hard timer that always settles (P2-11).
+  let timer
+  const guard = new Promise((resolve) => { timer = setTimeout(() => resolve({ timedOut: true }), timeoutMs) })
+  const probe = (async () => {
     const res = await fetchImpl(CHAT_ENDPOINT, {
       method: "POST",
       headers: { "content-type": "application/json", origin: SITE_ORIGIN, "user-agent": USER_AGENT },
@@ -104,9 +125,15 @@ export async function pingModel(model, { fetchImpl = fetch, signal, timeoutMs = 
       ms: Date.now() - started,
       ...(res.ok ? {} : { error: String(message).slice(0, 240) }),
     }
+  })()
+  probe.catch(() => { /* late rejection after the guard won must not be unhandled */ })
+  try {
+    const result = await Promise.race([probe, guard])
+    if (result?.timedOut) return { model, ok: false, status: 0, ms: Date.now() - started, error: `probe timeout after ${timeoutMs}ms` }
+    return result
   } catch (error) {
     return { model, ok: false, status: 0, ms: Date.now() - started, error: String(error?.message ?? error) }
-  }
+  } finally { clearTimeout(timer) }
 }
 
 // The free pool answers a refusal only after ~50 s of queueing, so probes run a few at a
@@ -128,12 +155,19 @@ export async function statusInfo(ctx = {}) {
   const fetchImpl = ctx.fetchImpl ?? fetch
   const account = loadAccount({ directory: ctx.directory ?? "" })
   let health = null
+  let healthTimer
   try {
-    const res = await fetchImpl(`${WORKER_ORIGIN}/`, { headers: { "user-agent": USER_AGENT }, signal: ctx.signal })
-    health = { status: res.status, body: (await res.text().catch(() => "")).slice(0, 200) }
+    const healthGuard = new Promise((resolve) => { healthTimer = setTimeout(() => resolve({ timedOut: true }), 6_000) })
+    const healthProbe = (async () => {
+      const res = await fetchImpl(`${WORKER_ORIGIN}/`, { headers: { "user-agent": USER_AGENT }, signal: ctx.signal })
+      return { status: res.status, body: (await res.text().catch(() => "")).slice(0, 200) }
+    })()
+    healthProbe.catch(() => {})
+    const h = await Promise.race([healthProbe, healthGuard])
+    health = h?.timedOut ? { status: 0, error: "health probe timeout after 6000ms" } : h
   } catch (error) {
     health = { status: 0, error: String(error?.message ?? error) }
-  }
+  } finally { clearTimeout(healthTimer) }
   // No chat probe by default: the free pool spends 43-52 s on a refusal, which outlives most
   // hosts' tool deadline. Health + login are fast; availability is `rusherai_models`' job.
   const probes = ctx.probe
@@ -186,50 +220,52 @@ export async function ensureProfile({ idToken, uid, email, displayName, fetchImp
 export async function checkinInfo(ctx = {}) {
   const fetchImpl = ctx.fetchImpl ?? fetch
   const signal = ctx.signal
-  const { idToken, uid, email } = await sessionOf(ctx)
-  const { profile, created } = await ensureProfile({ idToken, uid, email, fetchImpl, signal })
-  const now = Date.now()
-  const summaryBefore = summarizeProfile(profile)
-  if (summaryBefore.windowExpired) {
-    const fields = { used: 0, weeklyTokens: WEEKLY_TOKENS, periodStart: now, updatedAt: now }
-    await patchDoc({ path: `users/${uid}`, fields, idToken, fetchImpl, signal })
-    const after = summarizeProfile({ ...profile, ...fields })
-    return {
-      outcome: "claimed",
-      message: `周额度已刷新：used 归零，本周可用 ${WEEKLY_TOKENS.toLocaleString("en-US")} tokens（另有奖励 ${after.bonusTokens.toLocaleString("en-US")}）`,
-      profile: after,
-      rolledOver: true,
+  return await withSession(ctx, async ({ idToken, uid, email }) => {
+    const { profile, created } = await ensureProfile({ idToken, uid, email, fetchImpl, signal })
+    const now = Date.now()
+    const summaryBefore = summarizeProfile(profile)
+    if (summaryBefore.windowExpired) {
+      const fields = { used: 0, weeklyTokens: WEEKLY_TOKENS, periodStart: now, updatedAt: now }
+      await patchDoc({ path: `users/${uid}`, fields, idToken, fetchImpl, signal })
+      const after = summarizeProfile({ ...profile, ...fields })
+      return {
+        outcome: "claimed",
+        message: `周额度已刷新：used 归零，本周可用 ${WEEKLY_TOKENS.toLocaleString("en-US")} tokens（另有奖励 ${after.bonusTokens.toLocaleString("en-US")}）`,
+        profile: after,
+        rolledOver: true,
+      }
     }
-  }
-  return {
-    outcome: created ? "created" : "already",
-    message: created
-      ? "账号档案已初始化（50M tokens/周窗口从此刻开始）"
-      : `周窗口内：剩余 ${summaryBefore.available.toLocaleString("en-US")} tokens，${formatHours(summaryBefore.msUntilReset)} 后自动刷新`,
-    profile: summaryBefore,
-    rolledOver: false,
-  }
+    return {
+      outcome: created ? "created" : "already",
+      message: created
+        ? "账号档案已初始化（50M tokens/周窗口从此刻开始）"
+        : `周窗口内：剩余 ${summaryBefore.available.toLocaleString("en-US")} tokens，${formatHours(summaryBefore.msUntilReset)} 后自动刷新`,
+      profile: summaryBefore,
+      rolledOver: false,
+    }
+  })
 }
 
 export async function balanceInfo(ctx = {}) {
   const fetchImpl = ctx.fetchImpl ?? fetch
   const signal = ctx.signal
-  const { idToken, uid, email } = await sessionOf(ctx)
-  const { profile, created } = await ensureProfile({ idToken, uid, email, fetchImpl, signal })
-  const summary = summarizeProfile(profile)
-  let referrals = []
-  try {
-    referrals = await runQuery({ collection: "referrals", field: "referrerUid", value: uid, idToken, limit: 20, fetchImpl, signal })
-  } catch { referrals = [] }
-  return {
-    profile: summary,
-    profileCreated: created,
-    referralCode: summary.referralCode,
-    referralLink: summary.referralCode ? `${SITE_ORIGIN}/?ref=${summary.referralCode}` : null,
-    invites: referrals.length,
-    invitees: referrals.slice(0, 10).map((r) => ({ name: r.newUserName ?? "", at: r.createdAt ?? 0 })),
-    weeklyResetInMs: summary.msUntilReset,
-  }
+  return await withSession(ctx, async ({ idToken, uid, email }) => {
+    const { profile, created } = await ensureProfile({ idToken, uid, email, fetchImpl, signal })
+    const summary = summarizeProfile(profile)
+    let referrals = []
+    try {
+      referrals = await runQuery({ collection: "referrals", field: "referrerUid", value: uid, idToken, limit: 20, fetchImpl, signal })
+    } catch { referrals = [] }
+    return {
+      profile: summary,
+      profileCreated: created,
+      referralCode: summary.referralCode,
+      referralLink: summary.referralCode ? `${SITE_ORIGIN}/?ref=${summary.referralCode}` : null,
+      invites: referrals.length,
+      invitees: referrals.slice(0, 10).map((r) => ({ name: r.newUserName ?? "", at: r.createdAt ?? 0 })),
+      weeklyResetInMs: summary.msUntilReset,
+    }
+  })
 }
 
 // ---- referral activity ---------------------------------------------------------------------
@@ -250,58 +286,71 @@ async function pendingInvites({ uid, idToken, profile, fetchImpl, signal }) {
 }
 
 export async function referralInfo({ code = "", action = "", ...ctx } = {}) {
+  return await withSession(ctx, (session) => referralInfoAuthed({ code, action, ctx, session }))
+}
+
+async function referralInfoAuthed({ code, action, ctx, session }) {
+  const { idToken, uid, email } = session
   const fetchImpl = ctx.fetchImpl ?? fetch
   const signal = ctx.signal
-  const { idToken, uid, email } = await sessionOf(ctx)
   const { profile } = await ensureProfile({ idToken, uid, email, fetchImpl, signal })
   const summary = summarizeProfile(profile)
   const wanted = String(code ?? "").trim().toUpperCase().replace(/[^A-Z0-9]/g, "")
   const mode = String(action ?? "").trim().toLowerCase() || (wanted ? "redeem" : "info")
 
   if (mode === "claim") {
-    const { rows, fresh, claimed } = await pendingInvites({ uid, idToken, profile, fetchImpl, signal })
-    if (!fresh.length) {
+    // Serialize read+commit across isolates with a per-uid lockfile, and RE-READ the profile inside
+    // the lock: the atomic increment prevents lost updates, but two concurrent claims that both read
+    // claimedRefs=[] would each increment +5M (appendMissingElements dedups the array, not the
+    // increment). The lock + fresh read closes that local double-claim window (P2-14). A claim racing
+    // the site's own web UI still can't be fully serialized without a server precondition (rules
+    // forbid readWrite transactions here), so this narrows — not eliminates — cross-client races.
+    return await withClaimLock(uid, async () => {
+      const liveProfile = (await getDoc({ path: `users/${uid}`, idToken, fetchImpl, signal })) ?? profile
+      const liveSummary = summarizeProfile(liveProfile)
+      const { rows, fresh, claimed } = await pendingInvites({ uid, idToken, profile: liveProfile, fetchImpl, signal })
+      if (!fresh.length) {
+        return {
+          action: "claim",
+          claimed: 0,
+          pending: rows.length,
+          message: rows.length
+            ? `没有新的待领邀请（${rows.length} 条流水都已领过）`
+            : "名下还没有邀请流水：把你的邀请码发给别人，对方兑换后就能领",
+          profile: liveSummary,
+        }
+      }
+      const bonus = fresh.length * REFERRAL_BONUS
+      const newUids = fresh.map((f) => f.newUserUid)
+      // Atomic server-side increment + arrayUnion: no lost update vs a read-modify-write of absolute
+      // values. No precondition: rules reject readWrite transactions, blind atomic commit is allowed
+      // (recon measured 200).
+      await commit({
+        idToken, fetchImpl, signal,
+        writes: [{
+          update: `users/${uid}`,
+          fields: { updatedAt: Date.now() },
+          transform: [
+            { field: "bonusTokens", increment: bonus },
+            { field: "referralCount", increment: fresh.length },
+            { field: "claimedRefs", appendMissingElements: newUids },
+          ],
+        }],
+      })
+      const fields = {
+        bonusTokens: liveSummary.bonusTokens + bonus,
+        referralCount: liveSummary.referralCount + fresh.length,
+        claimedRefs: [...claimed, ...newUids],
+      }
       return {
         action: "claim",
-        claimed: 0,
-        pending: rows.length,
-        message: rows.length
-          ? `没有新的待领邀请（${rows.length} 条流水都已领过）`
-          : "名下还没有邀请流水：把你的邀请码发给别人，对方兑换后就能领",
-        profile: summary,
+        claimed: fresh.length,
+        bonus,
+        claimable: fresh.map((f) => ({ uid: f.newUserUid, name: f.newUserName ?? "", at: f.createdAt ?? 0 })),
+        profile: summarizeProfile({ ...liveProfile, ...fields }),
+        note: `邀请人自领：每个有效邀请 +${REFERRAL_BONUS.toLocaleString("en-US")} tokens（原子 increment 写回自己的 bonusTokens）`,
       }
-    }
-    const bonus = fresh.length * REFERRAL_BONUS
-    const newUids = fresh.map((f) => f.newUserUid)
-    // Atomic server-side increment + arrayUnion (appendMissingElements): concurrent claims — or the
-    // site's own increment racing ours — can no longer lose updates or double-credit, which a
-    // read-modify-write of absolute values would (P2-7). No precondition: rules reject readWrite
-    // transactions here, but a blind atomic commit with transforms is allowed (recon measured 200).
-    await commit({
-      idToken, fetchImpl, signal,
-      writes: [{
-        update: `users/${uid}`,
-        fields: { updatedAt: Date.now() },
-        transform: [
-          { field: "bonusTokens", increment: bonus },
-          { field: "referralCount", increment: fresh.length },
-          { field: "claimedRefs", appendMissingElements: newUids },
-        ],
-      }],
     })
-    const fields = {
-      bonusTokens: summary.bonusTokens + bonus,
-      referralCount: summary.referralCount + fresh.length,
-      claimedRefs: [...claimed, ...newUids],
-    }
-    return {
-      action: "claim",
-      claimed: fresh.length,
-      bonus,
-      claimable: fresh.map((f) => ({ uid: f.newUserUid, name: f.newUserName ?? "", at: f.createdAt ?? 0 })),
-      profile: summarizeProfile({ ...profile, ...fields }),
-      note: `邀请人自领：每个有效邀请 +${REFERRAL_BONUS.toLocaleString("en-US")} tokens（原子 increment 写回自己的 bonusTokens）`,
-    }
   }
 
   if (mode === "info") {
@@ -340,13 +389,23 @@ export async function referralInfo({ code = "", action = "", ...ctx } = {}) {
   }
 
   const now = Date.now()
-  // Write the create-only ledger row FIRST (keyed by the caller's uid, so it is idempotent and safe
-  // to retry). If it fails the account is NOT yet bound, so the user can retry; binding referredBy
-  // first would permanently lock the relation even when the ledger write failed, leaving the inviter
-  // unable to ever claim and the invitee unable to re-bind (P2-8).
-  const existingLedger = await getDoc({ path: `referrals/${uid}`, idToken, fetchImpl, signal }).catch(() => null)
-  let ledger = existingLedger ? "exists" : "written"
-  if (!existingLedger) {
+  // Write the create-only ledger row FIRST (keyed by the caller's uid). getDoc returns null ONLY on
+  // 404; a 403/5xx/network error propagates rather than being mistaken for "absent" (P2-13), so we
+  // never blindly PATCH a create-only doc we failed to read. If the ledger write fails the account is
+  // NOT yet bound, so the user can retry (P2-8).
+  const existingLedger = await getDoc({ path: `referrals/${uid}`, idToken, fetchImpl, signal })
+  let ledger = "written"
+  if (existingLedger) {
+    // The ledger is create-only and permanent. If it already records a DIFFERENT inviter, binding a
+    // new code would fork ledger vs binding and let the wrong inviter claim the bonus (P1-B). Only a
+    // same-inviter retry is idempotent; a conflicting code is rejected, never silently re-bound.
+    if (existingLedger.referrerUid && existingLedger.referrerUid !== target.uid) {
+      const err = new Error(`这个账号已有一条指向其他邀请人的邀请流水（${existingLedger.referrerCode ?? existingLedger.referrerUid}），不能改绑到 ${wanted}；流水不可改写`)
+      err.code = "invalid_request"
+      throw err
+    }
+    ledger = "exists"
+  } else {
     try {
       await patchDoc({
         path: `referrals/${uid}`,
@@ -376,6 +435,24 @@ export async function referralInfo({ code = "", action = "", ...ctx } = {}) {
 }
 
 // ---- helpers ------------------------------------------------------------------------------
+
+// Cross-isolate claim lock: the gateway spawns a fresh isolate per request, so an in-memory mutex
+// would not serialize two concurrent claims. An O_EXCL lockfile (per uid) does; a stale lock left by
+// a crashed isolate is reclaimed after CLAIM_LOCK_STALE_MS so a crash cannot deadlock claims forever.
+const CLAIM_LOCK_STALE_MS = 15_000
+export async function withClaimLock(uid, fn) {
+  const lockFile = path.join(os.tmpdir(), `magpie-rusherai-claim-${uid}.lock`)
+  let acquired = false
+  for (let attempt = 0; attempt < 40 && !acquired; attempt++) {
+    try { writeFileSync(lockFile, `${process.pid} ${Date.now()}`, { flag: "wx" }); acquired = true } catch (e) {
+      if (e?.code !== "EEXIST") throw e
+      try { if (Date.now() - statSync(lockFile).mtimeMs > CLAIM_LOCK_STALE_MS) { unlinkSync(lockFile); continue } } catch { /* vanished */ }
+      await new Promise((r) => setTimeout(r, 150))
+    }
+  }
+  if (!acquired) { const err = new Error("领取正在进行中（另一个会话持有锁），请稍后重试"); err.code = "rate_limit"; throw err }
+  try { return await fn() } finally { try { unlinkSync(lockFile) } catch { /* already gone */ } }
+}
 
 export function formatHours(ms) {
   const hours = Math.max(0, Math.round((Number(ms) || 0) / 3_600_000))

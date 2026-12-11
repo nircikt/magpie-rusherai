@@ -147,11 +147,11 @@ src/tools.mjs        体检、模型矩阵、签到、余额、邀请
 src/firebase-key.mjs 站点公开的 Firebase Web API key（唯一持有处）
 ```
 
-## 八、验收记录（2026-12-11 18:50 SGT，本机实测，0.2.4）
+## 八、验收记录（2026-12-11 19:35 SGT，本机实测，0.2.5）
 
 | 步骤 | 命令 | 结果 |
 |---|---|---|
-| 安装 | `magpie plugin add github:nircikt/magpie-rusherai` | `(magpie-rusherai 0.2.4)  on` |
+| 安装 | `magpie plugin add github:nircikt/magpie-rusherai` | `(magpie-rusherai 0.2.5)  on` |
 | 工具名 | `magpie plugin list` | `magpie-rusherai_status / _models / _checkin / _balance / _referral`（**单前缀**，0.2.2 的双前缀 `_rusherai_status` 已修） |
 | 登录 | `magpie plugin login rusherai` → 选 1 | `✓ signed in to RusherAI` |
 | 体检工具 | `magpie tool magpie-rusherai_status` | **0.67 s** 返回健康 200 + 9 模型 + 登录态（普通对象，非 JSON 字符串） |
@@ -165,9 +165,13 @@ src/firebase-key.mjs 站点公开的 Firebase Web API key（唯一持有处）
 | **claim 原子 commit** | 真实 `:commit` increment + appendMissingElements | HTTP **200**，transformResults `[{integerValue:"0"},{nullValue:null}]`（真实 API 接受该形式） |
 | 延迟根治对照 | 0.2.2/globalThis 版：第三回合仍重新竞速 → 504 → 网关重试放大到 **70 s**（routing `tries=2 again=1 codes=504,499`） | 0.2.3 落盘版：第三回合起 **0.05 s**，`tries=1 again=0`，不再重试放大 |
 | 吞信号预算回归 | `fetchImpl=()=>new Promise(()=>{})` + `deadline:800` | **<5 s 返回 504**（修复前挂到内层 90 s） |
-| 单元测试 | `node --test tests/*.test.mjs` | **60/60 通过** |
+| **0.2.5 模型路由复核** | 临时调试日志 + 本地路径安装，网关发 `model=rusherai/sol` | relay 实收 `req.model="sol"`（**网关已剥前缀**）→ resolved=sol，非默认模型路由正常（排除误报） |
+| **0.2.5 redeem 防分叉** | 既有流水记邀请人 A，换码 B 重试 | 抛 `invalid_request`「不能改绑」，**不绑定**（修复前静默绑 B 致流水/绑定永久分叉） |
+| **0.2.5 claim 并发防双领** | 两个并发 claim（O_EXCL 锁 + 锁内重读） | 恰好 1 个 claimed=1、另一个 claimed=0，bonusTokens=**5M 非 10M** |
+| **0.2.5 流式首帧 429** | `stream:true` 首帧 rate_limit 信封 | 429 + **Retry-After: 2** + kept（修复前丢 Retry-After） |
+| 单元测试 | `node --test` | **74/74 通过**（0.2.4 的 60 + 第三轮 14 回归） |
 | 交付自检 | `node scripts/check.mjs` | **243 项全部通过** |
 
-> 上游免费池排队延迟（404 p50 ~46 s）是服务器行为，插件无法压缩；插件的价值在于：① 50 s 硬预算**真正生效**（不再被吞信号的 fetch 拖到 90 s）；② 首个拒绝后 3 s 宽限提前退出；③ **落盘冷却缓存让第二回合之后的请求 0 s 应答**，并消除 504 触发的网关重试放大；④ 0.2.4 修复邀请流水对真实 API 静默全废（#224）、流式错误伪装成功、claim 并发双领，并把登录态 idToken 落盘缓存使快路径不再付 Firebase 往返。
+> 上游免费池排队延迟（404 p50 ~46 s）是服务器行为，插件无法压缩；插件的价值在于：① 50 s 硬预算**真正生效**（不再被吞信号的 fetch 拖到 90 s）；② 首个拒绝后 3 s 宽限提前退出（仅对真实上游状态启动，传输错误不误杀兄弟）；③ **落盘冷却缓存让第二回合之后的请求 0 s 应答**，并消除 504 触发的网关重试放大；④ 0.2.4 修复邀请流水对真实 API 静默全废（#224）、流式错误伪装成功，并把登录态 idToken 落盘缓存；⑤ 0.2.5 修复 redeem 换码/并发分叉错领（P1）、claim 本机并发双领、流式预读裸抛/无预算/丢 Retry-After/无信息首帧、usage 缓存落盘与 TTL 现取、idToken 401 失效回路、探测硬超时。
 
 MIT.
