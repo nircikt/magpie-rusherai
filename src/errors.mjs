@@ -37,6 +37,12 @@ export function errorResponse(status, code, message, headers = {}) {
 
 // Exact model-level phrases only. A broad /unavailable/ would swallow "service unavailable".
 const MODEL_ONLY = /model is unavailable|model_not_found|model_not_supported|unsupported_model|not available for free|模型不存在|模型不可用|模型不支持/i
+// R14-5: the worker's free-pool refusal is STOCHASTIC per request (measured ~3% of identical requests
+// answer 200), and its own text says the paid route is available right now. Mapping it to a model-level
+// 404 made magpie SHELF the model, which removes even that ~3% chance for the whole shelve window —
+// the single most frequent path (~91% of turns) was actively suppressing the only wins available.
+// It is a capacity verdict, not a missing model: report a short, retryable 429 and keep the model live.
+const POOL_CAPACITY = /unavailable for free|not available for free|paid version is available/i
 const AUTH_FAIL = /invalid_token|invalid_grant|invalid_id_token|unauthorized|token_expired|api[_ ]?key[_ ]?not[_ ]?valid/i
 // R12: the worker also reports exhaustion with SPACES ("quota exhausted for today", "quota exceeded",
 // "balance exhausted") in a 200 envelope. Only the underscore spellings were recognised, so those
@@ -51,6 +57,10 @@ const BROKE = /insufficient[_ ](?:balance|credit|quota)|quota_exceeded|quota\s+e
 export function asApiError(status, payload) {
   const code = String(payload?.code ?? payload?.error?.code ?? payload?.error_code ?? "")
   const msg = String(payload?.message ?? payload?.error?.message ?? (typeof payload?.error === "string" ? payload.error : "") ?? "")
+
+  // R14-5: capacity refusal first — it must NOT become a model-shelving 404 (see POOL_CAPACITY).
+  if (POOL_CAPACITY.test(code) || POOL_CAPACITY.test(msg))
+    return new ApiError(429, CODES.rateLimited, msg || "免费池此刻未分配该模型，稍后重试", { retryAfter: 2 })
 
   if (MODEL_ONLY.test(code) || MODEL_ONLY.test(msg))
     return new ApiError(404, CODES.modelUnavailable, msg || "该模型当前不可用")

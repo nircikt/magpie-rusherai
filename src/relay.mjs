@@ -24,7 +24,17 @@ const IDLE_TIMEOUT_MS = 120_000    // max gap between two real data frames
 const RETRY_DELAY_MS = 600
 const RACE_WIDTH = 3               // identical requests per round
 const RACE_ROUNDS = 1              // the budget below leaves no room for a second round
-const COOLDOWN_MS = 5 * 60_000     // after two empty turns: serve the cached verdict instantly
+// R14-1: the cooldown used to be 5 minutes after just TWO empty turns. With the measured per-request
+// hit rate ~3% (README §1), a 3-wide round misses ~91% of the time, so two consecutive misses happen
+// ~83% of the time EVEN WHEN THE POOL IS OPEN. The plugin therefore spent most wall-clock time serving
+// instant 429s with ZERO upstream probing — it could not even observe recovery, and a genuinely open
+// pool looked permanently dead. Two misses are the EXPECTED outcome of a 3% pool, not shutdown evidence.
+// Now: require a longer run of misses, and keep the pause short so recovery is picked up quickly.
+const EMPTY_STREAK_LIMIT = 6       // ~18 refusals at width 3 before we call the pool shut
+const COOLDOWN_MS = 45_000         // short pause: bounds gateway amplification, still probes recovery
+// R14-2: upstream Retry-After was adopted verbatim (3600 seen in the wild), so ONE transient upstream
+// 429 rested the account for an hour. Cap it: our own verdict must never rest longer than the cooldown.
+const MAX_RETRY_AFTER_S = 60
 // A 200 is a fast-path hit (~4 s measured); a 404 takes 14-61 s. So once the first refusal
 // arrives, other in-flight requests get only this much grace to produce a 200 before they are
 // aborted and the real refusal is returned. Keeps the "one 200 in the batch wins" property
@@ -205,19 +215,20 @@ async function raceUpstream({ fetchImpl, upstreamBody, signal, extraHeaders, wid
       const text = await res.text().catch(() => "")
       const out = { status: res.status, text, retryAfter: res.headers.get("retry-after") }
       settledResults.push(out)
-      // A3: grace exists because the pool's 404 refusal is SLOW (14-61 s), so siblings have already
-      // had ample time to land a 200. A FAST real 5xx (CF 502/503 can return <1 s) does not satisfy
-      // that premise — starting grace on it would abort a healthy sibling whose 200 lands ~4 s in.
-      // Only the stochastic 404 starts the grace window; other statuses end via allDone/deadline.
-      if (res.status === 404) releaseFirst()
+      // R14-4: grace used to start on the FIRST 404 and abort every sibling 3 s later. Measured
+      // latencies make that actively harmful: a 404 lands at 14–62 s while a 200 can land at 37–48 s,
+      // i.e. INSIDE the 50 s budget. Aborting siblings at first-404+3 s turned winnable turns into
+      // refusals and then fed the cooldown. Grace now only starts once EVERY attempt has settled
+      // without a 200 — at that point nothing healthy is left to kill, and it merely bounds the wait
+      // for a host fetchImpl that swallows AbortSignal.
+      if (settledResults.length >= Math.max(1, width)) releaseFirst()
       return out
     } catch (error) {
       const out = { status: 0, error }
       settledResults.push(out)
-      // A transport failure (status 0) does NOT start the grace window: grace exists because a real
-      // refusal is slow (14-61 s) so siblings have had ample time; a fast connection reset must not
-      // prematurely abort a healthy sibling whose 200 lands ~4 s in (P2-15). allDone still ends the
-      // round when every attempt fails this way.
+      // A transport failure (status 0) does NOT start the grace window on its own: a fast connection
+      // reset must not prematurely abort a healthy sibling whose 200 lands ~4 s in (P2-15).
+      if (settledResults.length >= Math.max(1, width)) releaseFirst()
       return out
     }
   }
@@ -376,20 +387,35 @@ export async function* sseEvents(res, signal) {
 // Tests inject a private in-memory `state` to stay isolated and avoid touching the real file.
 const STATE_FILE = join(tmpdir(), "magpie-rusherai-relay-state.v1.json")
 const EMPTY_STATE = () => ({ emptyStreak: 0, cooldownUntil: 0, lastRefusal: null })
-// Under node:test, keep state in-process (resettable) so tests never touch the real hint file.
+// R14-3: the cooldown used to be keyed by PROVIDER, so one model's stochastic refusal plus another
+// model's refusal made two ticks and shut down all nine aliases for every account. The real fault
+// domain is per-model (the worker routes each model independently), so the verdict is now per-model.
+// The disk document keeps a `models` map; a relay instance works on one model's view of it.
+const EMPTY_DOC = () => ({ models: {} })
 const IS_TEST = !!process.env.NODE_TEST_CONTEXT
-let testState = EMPTY_STATE()
-export function __resetRelayState() { testState = EMPTY_STATE() }
+let testState = EMPTY_DOC()
+export function __resetRelayState() { testState = EMPTY_DOC() }
+function normalizeEntry(e) {
+  return { emptyStreak: Number(e?.emptyStreak) || 0, cooldownUntil: Number(e?.cooldownUntil) || 0, lastRefusal: e?.lastRefusal ?? null }
+}
 function loadDiskState() {
   try {
     const s = JSON.parse(readFileSync(STATE_FILE, "utf8"))
-    return { emptyStreak: Number(s.emptyStreak) || 0, cooldownUntil: Number(s.cooldownUntil) || 0, lastRefusal: s.lastRefusal ?? null }
-  } catch { return EMPTY_STATE() }
+    // Pre-0.2.17 files were a single flat verdict; keep reading them as the default model's entry
+    // so an upgrade does not silently forget a live cooldown.
+    const models = {}
+    if (s && typeof s.models === "object" && s.models) {
+      for (const [k, v] of Object.entries(s.models)) models[k] = normalizeEntry(v)
+    } else if (s && (s.cooldownUntil || s.emptyStreak || s.lastRefusal)) {
+      models[DEFAULT_MODEL] = normalizeEntry(s)
+    }
+    return { models }
+  } catch { return EMPTY_DOC() }
 }
-function saveDiskState(st) {
+function saveDiskState(doc) {
   try {
     const tmp = `${STATE_FILE}.${process.pid}.tmp`
-    writeFileSync(tmp, JSON.stringify(st), { mode: 0o600 })
+    writeFileSync(tmp, JSON.stringify(doc), { mode: 0o600 })
     renameSync(tmp, STATE_FILE) // atomic: concurrent isolates never read a half-written file
   } catch { /* a failed hint write must never break the request */ }
 }
@@ -402,27 +428,37 @@ function saveDiskState(st) {
 // to lose. Ticks older than the refusal window are pruned on every count.
 const TICK_DIR = join(tmpdir(), "magpie-rusherai-relay-ticks.v1")
 const TICK_TTL_MS = REFUSAL_TTL_MS
-function countTicks() {
+// R14-3: ticks are per-model too, else cross-model refusals still add up into one shutdown verdict.
+const tickTag = (model) => String(model).replace(/[^A-Za-z0-9._-]/g, "_")
+function countTicks(model) {
   let n = 0
   const now = Date.now()
+  const tag = tickTag(model)
   let names = []
   try { names = readdirSync(TICK_DIR) } catch { return 0 }
   for (const f of names) {
-    const m = /^tick-(\d+)-/.exec(f)
+    const m = /^tick-(\d+)-([^-]+(?:\.[^-]+)*)-/.exec(f)
     const at = m ? Number(m[1]) : 0
     if (!at || now - at > TICK_TTL_MS) { try { unlinkSync(join(TICK_DIR, f)) } catch { /* raced */ } ; continue }
-    n += 1
+    if (m && m[2] === tag) n += 1
   }
   return n
 }
-function addTick() {
+function addTick(model) {
   try {
     mkdirSync(TICK_DIR, { recursive: true })
-    writeFileSync(join(TICK_DIR, `tick-${Date.now()}-${process.pid}-${Math.random().toString(36).slice(2, 8)}`), "")
+    writeFileSync(join(TICK_DIR, `tick-${Date.now()}-${tickTag(model)}-${process.pid}-${Math.random().toString(36).slice(2, 8)}`), "")
   } catch { /* counting must never break the request */ }
 }
-function clearTicks() {
-  try { for (const f of readdirSync(TICK_DIR)) { try { unlinkSync(join(TICK_DIR, f)) } catch { /* raced */ } } } catch { /* none */ }
+function clearTicks(model) {
+  const tag = tickTag(model)
+  try {
+    for (const f of readdirSync(TICK_DIR)) {
+      const m = /^tick-(\d+)-([^-]+(?:\.[^-]+)*)-/.exec(f)
+      // A missing model means "clear everything" (used by the reset helpers).
+      if (model == null || (m && m[2] === tag)) { try { unlinkSync(join(TICK_DIR, f)) } catch { /* raced */ } }
+    }
+  } catch { /* none */ }
 }
 
 // The chat endpoint is anonymous, so an upstream 401 here is never a credential failure (only a CF
@@ -456,9 +492,19 @@ export function createRelay({ fetchImpl, options = {}, state }) {
         }), { status: 404, headers: { "content-type": "application/json", "x-magpie-sign-in": "kept" } })
       }
     } catch { /* a truly unparseable input keeps the old permissive behaviour */ }
-    // Load fresh per request so this isolate sees verdicts written by other isolates.
-    const st = state ?? (IS_TEST ? testState : loadDiskState())
-    const persist = () => { if (!state && !IS_TEST) saveDiskState(st) }
+    // R14-6: a Request object carries its own body and signal. Reading only `init.body` meant a host
+    // calling `fetch(new Request(url, {method:"POST", body}))` sent an EMPTY messages array upstream.
+    let bodySource = init?.body
+    if (bodySource == null && typeof input === "object" && input !== null && typeof input.clone === "function") {
+      try { bodySource = await input.clone().text() } catch { bodySource = null }
+    }
+    const callerSignal = init?.signal ?? (typeof input === "object" && input !== null ? input.signal : undefined)
+    const req = parseRequestBody(bodySource)
+    const model = isKnownModel(req.model) ? req.model : DEFAULT_MODEL
+    // Load fresh per request so this isolate sees verdicts written by other isolates — for THIS model.
+    const doc = state ? null : (IS_TEST ? testState : loadDiskState())
+    const st = state ?? (doc.models[model] ??= EMPTY_STATE())
+    const persist = () => { if (doc && !IS_TEST) { doc.models[model] = st; saveDiskState(doc) } }
     // R13-D1: EVERY non-success write goes through here. `st` was loaded when the request started, so
     // on production (one isolate per request) it can be tens of seconds stale: another isolate may have
     // established the cooldown in between. Writing `st` wholesale then erased that verdict — measured
@@ -467,16 +513,18 @@ export function createRelay({ fetchImpl, options = {}, state }) {
     // leaving cooling=false and reopening exactly the gateway-504 amplification R12 closed. Adopting the
     // disk verdict before writing makes an empty turn unable to lower a live cooldown. `noteContent` and
     // the 200-header path keep plain `persist()` because clearing on a real success is deliberate.
+    // R14-3: other models' entries are re-read too, so a per-model write never erases a sibling model.
     const persistVerdict = () => {
-      if (state || IS_TEST) { persist(); return }
-      const disk = loadDiskState()
-      if (disk.cooldownUntil > Date.now()) st.cooldownUntil = Math.max(st.cooldownUntil, disk.cooldownUntil)
-      if (!st.lastRefusal && disk.lastRefusal) st.lastRefusal = disk.lastRefusal
-      else if (disk.lastRefusal && st.lastRefusal && disk.lastRefusal.at > st.lastRefusal.at) st.lastRefusal = disk.lastRefusal
-      saveDiskState(st)
+      if (!doc || IS_TEST) { persist(); return }
+      const fresh = loadDiskState()
+      const other = fresh.models?.[model]
+      if (other && other.cooldownUntil > Date.now()) st.cooldownUntil = Math.max(st.cooldownUntil, other.cooldownUntil)
+      if (!st.lastRefusal && other?.lastRefusal) st.lastRefusal = other.lastRefusal
+      else if (other?.lastRefusal && st.lastRefusal && other.lastRefusal.at > st.lastRefusal.at) st.lastRefusal = other.lastRefusal
+      for (const [k, v] of Object.entries(fresh.models ?? {})) if (k !== model) doc.models[k] = v
+      doc.models[model] = st
+      saveDiskState(doc)
     }
-    const req = parseRequestBody(init?.body)
-    const model = isKnownModel(req.model) ? req.model : DEFAULT_MODEL
     const wantStream = req.stream !== false
     // Map the standard OpenAI reasoning fields magpie's openai-compatible SDK sends for a reasoning
     // model onto the site's `thinking` toggle, so a per-request 思考档 reaches upstream (the free pool
@@ -531,7 +579,7 @@ export function createRelay({ fetchImpl, options = {}, state }) {
     const noteContent = () => {
       // R12: real content also clears the on-disk dead-turn ticks, else a single success followed by one
       // dead turn would already count 2 and shut the pool.
-      if (!state && !IS_TEST) clearTicks()
+      if (!state && !IS_TEST) clearTicks(model)
       if (st.emptyStreak !== 0 || st.cooldownUntil !== 0) { st.emptyStreak = 0; st.cooldownUntil = 0; persist() }
     }
     // R12: count an empty turn against a FRESH disk read. The streak used to be a whole-snapshot
@@ -543,18 +591,18 @@ export function createRelay({ fetchImpl, options = {}, state }) {
       if (cooling) return
       if (!state && !IS_TEST) {
         // Production: one atomic tick per dead turn, then decide from the count (see TICK_DIR above).
-        addTick()
-        const streak = countTicks()
+        addTick(model)
+        const streak = countTicks(model)
         const disk = loadDiskState()
         if (!st.lastRefusal && disk.lastRefusal) st.lastRefusal = disk.lastRefusal
-        if (streak >= 2) { st.cooldownUntil = Date.now() + COOLDOWN_MS; clearTicks(); st.emptyStreak = 0 }
+        if (streak >= EMPTY_STREAK_LIMIT) { st.cooldownUntil = Date.now() + COOLDOWN_MS; clearTicks(model); st.emptyStreak = 0 }
         else st.emptyStreak = streak
         // R13-D1: adopt any cooldown another isolate established before writing (see persistVerdict).
         persistVerdict()
         return
       }
       st.emptyStreak += 1
-      if (st.emptyStreak >= 2) { st.cooldownUntil = Date.now() + COOLDOWN_MS; st.emptyStreak = 0 }
+      if (st.emptyStreak >= EMPTY_STREAK_LIMIT) { st.cooldownUntil = Date.now() + COOLDOWN_MS; st.emptyStreak = 0 }
       persist()
     }
     let res
@@ -563,9 +611,9 @@ export function createRelay({ fetchImpl, options = {}, state }) {
       if (remaining <= 500) break
       let raced
       try {
-        raced = await raceUpstream({ fetchImpl, upstreamBody, signal: init?.signal, width: raceWidth, budgetMs: remaining, graceMs })
+        raced = await raceUpstream({ fetchImpl, upstreamBody, signal: callerSignal, width: raceWidth, budgetMs: remaining, graceMs })
       } catch (error) {
-        if (init?.signal?.aborted) throw error
+        if (callerSignal?.aborted) throw error
         // R4-1: every attempt failing at the transport layer (ECONNREFUSED / DNS / reset) used to
         // throw a BARE Error out of loader.fetch — no status, no x-magpie-sign-in: kept, so the host
         // could not tell a network blip from a credential failure. Surface it as a real 502+kept.
@@ -580,7 +628,7 @@ export function createRelay({ fetchImpl, options = {}, state }) {
       const apiError = upstreamError(raced.status, payload)
       // A8: honour the upstream's own Retry-After when present (e.g. 3600) instead of the fixed 2/60
       // guess, so the gateway does not retry an exhausted pool too early.
-      if (raced.retryAfter) { const ra = Number(raced.retryAfter); if (Number.isFinite(ra) && ra > 0) apiError.retryAfter = ra }
+      if (raced.retryAfter) { const ra = Number(raced.retryAfter); if (Number.isFinite(ra) && ra > 0) apiError.retryAfter = Math.min(MAX_RETRY_AFTER_S, Math.ceil(ra)) } // R14-2: cap (3600 seen upstream)
       // R13-D1: this write lands BEFORE noteEmpty(), so a plain persist() here was the actual clobber:
       // a stale `st` (loaded at request start) overwrote another isolate's live cooldown with 0, and the
       // later noteEmpty then adopted nothing because the disk already read 0.
@@ -588,7 +636,7 @@ export function createRelay({ fetchImpl, options = {}, state }) {
       // 404 is the pool's stochastic "not this time" (and 5xx a transient), so another round is
       // the same thing the site does when the user presses send again — never a fabricated answer.
       const retriable = raced.status >= 500 || raced.status === 404
-      if (retriable && round < raceRounds && !init?.signal?.aborted && deadlineAt - Date.now() > 5_000) {
+      if (retriable && round < raceRounds && !callerSignal?.aborted && deadlineAt - Date.now() > 5_000) {
         await new Promise((r) => setTimeout(r, RETRY_DELAY_MS))
         continue
       }
@@ -599,7 +647,7 @@ export function createRelay({ fetchImpl, options = {}, state }) {
         st.emptyStreak = 0
         // R13-D3: production ticks were not cleared here, so dead→5xx→dead left the first tick alive
         // and the third one pushed count to 2 → spurious cooldown. Align with test-mode semantics.
-        if (!state && !IS_TEST) clearTicks()
+        if (!state && !IS_TEST) clearTicks(model)
         persistVerdict()
       } else persistVerdict()
       return errorResponseOf(apiError)
@@ -609,7 +657,7 @@ export function createRelay({ fetchImpl, options = {}, state }) {
       // AbortSignal (C3/C5), a user cancel that lands before the budget still ends the race via the
       // deadline (timeout:true) — without this guard it would feed the cooldown streak and two cancels
       // could wrongly shut the pool. Propagate the cancel like the body/peek paths (547/591/630).
-      if (init?.signal?.aborted) throw init.signal.reason ?? new Error("aborted")
+      if (callerSignal?.aborted) throw callerSignal.reason ?? new Error("aborted")
       // Nothing came back in time. Report the deadline, and attach the last real upstream
       // refusal (with its timestamp) so the caller learns why instead of "no answer".
       const fresh = st.lastRefusal && Date.now() - st.lastRefusal.at < REFUSAL_TTL_MS
@@ -657,8 +705,8 @@ export function createRelay({ fetchImpl, options = {}, state }) {
         const gate = new Promise((r) => { openGate = r })
         bodyTimer = setTimeout(() => { bodyTimedOut = true; openGate() }, Math.max(1_000, deadlineAt - Date.now()))
         const onCallerAbort = () => openGate()
-        if (init?.signal?.aborted) onCallerAbort()
-        else init?.signal?.addEventListener("abort", onCallerAbort, { once: true })
+        if (callerSignal?.aborted) onCallerAbort()
+        else callerSignal?.addEventListener("abort", onCallerAbort, { once: true })
         try {
           while (true) {
             const chunk = await Promise.race([reader.read(), gate])
@@ -670,13 +718,13 @@ export function createRelay({ fetchImpl, options = {}, state }) {
           bodyFailed = error
         } finally {
           clearTimeout(bodyTimer)
-          init?.signal?.removeEventListener("abort", onCallerAbort)
+          callerSignal?.removeEventListener("abort", onCallerAbort)
           try { reader.cancel().catch(() => {}) } catch { /* already released */ }
         }
       } else {
         text = await res.text().catch(() => "")
       }
-      if (init?.signal?.aborted) throw init.signal.reason ?? new Error("aborted")
+      if (callerSignal?.aborted) throw callerSignal.reason ?? new Error("aborted")
       if (bodyTimedOut) { noteEmpty(); return errorResponseOf(new ApiError(504, CODES_TIMEOUT, "上游正文读取超时")) } // R7-5: 200-then-silence feeds cooldown
       if (bodyFailed) return errorResponseOf(asApiError(502, bodyFailed))
       let payload
@@ -724,7 +772,7 @@ export function createRelay({ fetchImpl, options = {}, state }) {
       // The race budget covers TTFB; aggregating the whole body for a non-stream answer must also
       // stay inside the turn budget, or a slow drip could outlive the host probe window (P2-4).
       const bodyCtrl = new AbortController()
-      const bodySignal = init?.signal ? AbortSignal.any([init.signal, bodyCtrl.signal]) : bodyCtrl.signal
+      const bodySignal = callerSignal ? AbortSignal.any([callerSignal, bodyCtrl.signal]) : bodyCtrl.signal
       const bodyTimer = setTimeout(() => { truncated = true; bodyCtrl.abort(new Error("body budget")) }, Math.max(1_000, deadlineAt - Date.now()))
       try {
         for await (const payload of sseEvents(res, bodySignal)) {
@@ -743,12 +791,12 @@ export function createRelay({ fetchImpl, options = {}, state }) {
       } catch (error) {
         // P2-6: a caller cancellation is not a partial answer — propagate it. A body-budget or
         // upstream reset keeps whatever arrived but must be marked truncated, not "stop".
-        if (init?.signal?.aborted) throw error
+        if (callerSignal?.aborted) throw error
         truncated = true
       } finally { clearTimeout(bodyTimer) }
       // R7-2: a caller cancellation is never a partial answer — propagate it even if the loop ended
       // via EOF (parity with the JSON body path; the catch above handles the throwing case).
-      if (init?.signal?.aborted) throw init.signal.reason ?? new Error("aborted")
+      if (callerSignal?.aborted) throw callerSignal.reason ?? new Error("aborted")
       if (errRes) return errRes
       // R12: a body-budget cut is a TIMEOUT, not a transport failure. `truncated` is already set by the
       // budget timer or an upstream reset above; the old code collapsed both into a 502 "上游流为空",
@@ -777,11 +825,13 @@ export function createRelay({ fetchImpl, options = {}, state }) {
     // open until the 120 s idle watchdog even though the client hung up immediately (measured 120009 ms).
     // Tripping this signal rejects the generator's own abort race, so its `finally` releases the reader.
     const streamCtrl = new AbortController()
-    const peekSignal = init?.signal
-      ? AbortSignal.any([init.signal, peekCtrl.signal, streamCtrl.signal])
+    const peekSignal = callerSignal
+      ? AbortSignal.any([callerSignal, peekCtrl.signal, streamCtrl.signal])
       : AbortSignal.any([peekCtrl.signal, streamCtrl.signal])
     const events = sseEvents(res, peekSignal)
-    const peekBudget = Math.min(Math.max(1_000, deadlineAt - Date.now()), 10_000)
+    // R14-7: a hard 10 s cap on the first CONTENT frame turned a slow reasoning model into a 504 that
+    // then fed the cooldown. The turn budget is the only honest limit here.
+    const peekBudget = Math.max(1_000, deadlineAt - Date.now())
     let peekTimedOut = false
     let peekTimer = setTimeout(() => { peekTimedOut = true; peekCtrl.abort(new Error("peek budget")) }, peekBudget)
     let firstObj = null
@@ -809,7 +859,7 @@ export function createRelay({ fetchImpl, options = {}, state }) {
       // this catch; the peek used to lack it).
       clearTimeout(peekTimer)
       await events.return?.().catch?.(() => {})
-      if (init?.signal?.aborted) throw error
+      if (callerSignal?.aborted) throw error
       if (peekTimedOut) { noteEmpty(); return errorResponseOf(new ApiError(504, CODES_TIMEOUT, "上游首帧超时（只有 keepalive，无正文）")) } // R7-5
       // R7-3: an idle timeout during the peek is a TIMEOUT (504), not a transport failure (502) —
       // O16 cross-path parity with the race/body timeouts. A real socket reset stays 502.
@@ -824,7 +874,7 @@ export function createRelay({ fetchImpl, options = {}, state }) {
       await events.return?.().catch?.(() => {})
       // R7-3: defensive parity — if the peek budget fired or the caller cancelled, report that real
       // reason instead of a misleading "empty stream" 502 (the abort path normally throws above).
-      if (init?.signal?.aborted) throw init.signal.reason ?? new Error("aborted")
+      if (callerSignal?.aborted) throw callerSignal.reason ?? new Error("aborted")
       if (peekTimedOut) { noteEmpty(); return errorResponseOf(new ApiError(504, CODES_TIMEOUT, "上游首帧超时（只有 keepalive，无正文）")) } // R7-5
       noteEmpty() // R7-5: 200 header then an empty stream is still an empty pool turn
       return errorResponseOf(new ApiError(502, "upstream_error", "上游流没有返回任何内容"))

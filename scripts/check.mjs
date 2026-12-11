@@ -90,7 +90,13 @@ check(PROVIDER_NAME === "RusherAI", `PROVIDER_NAME 与显示名一致（${PROVID
 
   const r2 = await mk(async () => json({ error: "This model is unavailable for free. use this slug instead: a/b" }, 404)())("https://x/v1/chat/completions", { method: "POST", body: JSON.stringify({ model: "claude-opus-5.5", messages: [{ role: "user", content: "hi" }] }) })
   const j2 = await r2.json()
-  check(r2.status === 404 && j2.error?.code === "model_unavailable", `模型级 404 归一为 model_unavailable（实际 ${r2.status}/${j2.error?.code}）`)
+  // R14-5: the free-pool refusal is stochastic capacity (~3% of identical requests answer 200), so it
+  // must stay RETRYABLE. A model-shelving 404 here removed even that 3% for the whole shelve window.
+  check(r2.status === 429 && j2.error?.code === "rate_limited" && Number(r2.headers.get("retry-after")) > 0, `免费池容量拒绝归一为可重试 429（实际 ${r2.status}/${j2.error?.code}）`)
+
+  const r2b = await mk(async () => json({ error: "model_not_found" }, 404)())("https://x/v1/chat/completions", { method: "POST", body: JSON.stringify({ model: "claude-opus-5.5", messages: [{ role: "user", content: "hi" }] }) })
+  const j2b = await r2b.json()
+  check(r2b.status === 404 && j2b.error?.code === "model_unavailable", `真正缺失的模型仍归一为 model_unavailable（实际 ${r2b.status}/${j2b.error?.code}）`)
 
   const sse = ["data: {\"choices\":[{\"delta\":{\"content\":\"a\"}}]}", "data: {\"choices\":[{\"delta\":{\"content\":\"b\"}}]}", "data: [DONE]"].join("\n\n") + "\n\n"
   const r3 = await mk(async () => new Response(sse, { status: 200, headers: { "content-type": "text/event-stream" } }))("https://x/v1/chat/completions", { method: "POST", body: JSON.stringify({ model: "sol", messages: [{ role: "user", content: "hi" }], stream: true }) })
@@ -125,13 +131,52 @@ check(PROVIDER_NAME === "RusherAI", `PROVIDER_NAME 与显示名一致（${PROVID
 
   // R6-6: consecutive PURE timeouts (no refusal on record) must still establish cooldown, else a pool
   // slower than the budget never cools and the gateway's 504 retry amplification runs unbounded.
+  // R14-1: the run is 6 misses, not 2 — two misses are the expected outcome of a ~3%-hit open pool.
   let c6b = 0
   const mk6b = createRelay({ fetchImpl: async () => { c6b++; return new Promise(() => {}) }, options: { race: 1, rounds: 1, grace: 0, deadline: 1200 }, state: { emptyStreak: 0, cooldownUntil: 0, lastRefusal: null } })
   const a1 = await mk6b("https://x/v1/chat/completions", init6)
-  const a2 = await mk6b("https://x/v1/chat/completions", init6)
+  for (let i = 0; i < 5; i++) await mk6b("https://x/v1/chat/completions", init6)
   const before6b = c6b
   const a3 = await mk6b("https://x/v1/chat/completions", init6)
-  check(a1.status === 504 && a2.status === 429 && a3.status === 429 && c6b === before6b, `连续纯超时建立冷却且第三回合即时零调用防 504 放大（${a1.status}→${a2.status}→${a3.status}, calls=${c6b}）`)
+  check(a1.status === 504 && a3.status === 429 && c6b === before6b, `连续纯超时满 6 次建立冷却且随后即时零调用防 504 放大（${a1.status}→${a3.status}, calls=${c6b}）`)
+
+  // R14-2: an upstream Retry-After of 3600 must not rest the account for an hour.
+  const mkRA = (ra) => createRelay({ fetchImpl: async () => new Response(JSON.stringify({ error: "rate_limit exceeded" }), { status: 429, headers: { "content-type": "application/json", "retry-after": ra } }), state: { emptyStreak: 0, cooldownUntil: 0, lastRefusal: null }, options: { race: 1, rounds: 1, grace: 0, deadline: 2000 } })
+  const raBig = await mkRA("3600")("https://x/v1/chat/completions", init6)
+  check(raBig.headers.get("retry-after") === "60", `上游 Retry-After 封顶 60s（实际 ${raBig.headers.get("retry-after")}）`)
+
+  // R14-3: one model's refusals must not silence another model's probing (fault domain is per model).
+  const seen14 = []
+  const mkIso = createRelay({ fetchImpl: async (_u, i) => { seen14.push(JSON.parse(i.body).modelId); return json({ error: "This model is unavailable for free" }, 404)() }, options: { race: 1, rounds: 1, grace: 0, deadline: 2000 } })
+  const say14 = (model) => ({ method: "POST", body: JSON.stringify({ model, messages: [{ role: "user", content: "hi" }] }) })
+  for (let i = 0; i < 5; i++) {
+    await mkIso("https://x/v1/chat/completions", say14("sol"))
+    await mkIso("https://x/v1/chat/completions", say14("terra"))
+  }
+  const isoBefore = seen14.length
+  await mkIso("https://x/v1/chat/completions", say14("sol"))
+  check(seen14.length > isoBefore, "冷却按模型隔离：兄弟模型的拒绝不得让本模型停止探测")
+
+  // R14-4: a sibling that can still answer inside the budget must not be aborted by grace.
+  let ab14 = 0
+  let n14 = 0
+  const mkGrace = createRelay({
+    fetchImpl: async (_u, i) => {
+      const k = ++n14
+      if (k === 2) return new Promise((res, rej) => { const t = setTimeout(() => res(json({ content: "slow win" })()), 300); i?.signal?.addEventListener("abort", () => { ab14++; clearTimeout(t); rej(new Error("aborted")) }) })
+      await new Promise((r) => setTimeout(r, k === 1 ? 20 : 40))
+      return json({ error: "This model is unavailable for free" }, 404)()
+    },
+    state: { emptyStreak: 0, cooldownUntil: 0, lastRefusal: null }, options: { race: 3, grace: 100, deadline: 3000 },
+  })
+  const gRes = await mkGrace("https://x/v1/chat/completions", { method: "POST", body: JSON.stringify({ model: "gpt-6-astra", messages: [{ role: "user", content: "hi" }], stream: false }) })
+  check(gRes.status === 200 && ab14 === 0, `grace 不得掐死预算内的慢 200（实际 ${gRes.status}, aborted=${ab14}）`)
+
+  // R14-6: a Request object's own body must reach upstream (not an empty messages array).
+  let reqSeen = null
+  const mkReq = createRelay({ fetchImpl: async (_u, i) => { reqSeen = JSON.parse(i.body); return json({ content: "ok" })() }, state: { emptyStreak: 0, cooldownUntil: 0, lastRefusal: null }, options: { race: 1, rounds: 1, grace: 0, deadline: 2000 } })
+  await mkReq(new Request("https://gw/v1/chat/completions", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ model: "sol", messages: [{ role: "user", content: "request-body-probe" }], stream: false }) }))
+  check(reqSeen?.messages?.at(-1)?.content === "request-body-probe", "Request 对象的 body 被转发到上游（不丢消息）")
 
   // R7-1: a caller-cancelled turn (host swallows AbortSignal) must NOT feed the cooldown streak.
   const st7 = { emptyStreak: 0, cooldownUntil: 0, lastRefusal: null }
