@@ -45,7 +45,7 @@ export const RusherAIPlugin = async (ctx = {}, options = {}) => {
     race: Number(options?.race) || undefined,
     rounds: Number(options?.rounds) || undefined,
     // Grace after the first refusal for a sibling 200 to land (ms). 0 disables early exit.
-    grace: Number.isFinite(Number(options?.grace)) && Number(options?.grace) >= 0 ? Number(options.grace) : undefined,
+    grace: String(options?.grace ?? "").trim() !== "" && Number.isFinite(Number(options?.grace)) && Number(options?.grace) >= 0 ? Number(options.grace) : undefined,
     // Hard per-turn budget; must answer before the host probe gives up (60 s), otherwise the
     // host can only say "no answer" instead of the pool's real verdict. Guard against ≤0 / NaN.
     deadline: Number.isFinite(Number(options?.deadline)) && Number(options.deadline) > 0 ? Number(options.deadline) : undefined,

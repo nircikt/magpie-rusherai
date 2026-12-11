@@ -1,5 +1,26 @@
 # Changelog
 
+## 0.2.10 — 2026-12-11
+
+第七轮全面自检（对照 dsh-plugin-dev 契约 + 81 项交付自检）。独立 audit-r7 子代理 fresh-eyes 审计（探针 import 真实源码、注入私有 state，不触生产磁盘缓存）+ 本人逐路径复核。本轮聚焦「取消语义」「超时口径跨路径一致」「200 后空回合冷却」与「假阳正文」，全部为真实可复现缺陷。
+
+**确证真 bug（audit-r7 复现 + 本人实证）**
+- **R7-1（P2）用户取消被当空回合喂冷却**：`if(!res)` 超时块缺取消守卫。宿主吞 AbortSignal（C3/C5）时，用户取消恰逢 deadline → 取消被当空回合喂 streak，两次取消可错误关闭免费池。修复：块顶加 `if(init?.signal?.aborted) throw`（与正文/peek 路径同口径）。探针实证 streak 1→0。
+- **R7-2（P2）取消被吞成正常 EOF → 截断答案伪装完整成功**：`sseEvents` 的 `onAbort` 先 `reader.cancel()` 再 `abortReject()`；Web Streams `cancel()` 同步把 pending read 解析成 `{done:true}`，其 microtask 先于 rejection 入队 → `Promise.race` 取 done → 正常收口。流式取消发 `finish_reason:"stop"`+[DONE]+估算 usage（假阳，usage.jsonl 记全量）；非流式聚合取消返 200+部分正文+`truncated:false`。修复：**先 reject 再 cancel**，done 分支补取消守卫，非流式聚合循环后补 `if(init.signal.aborted) throw`。旧测试只断言「不挂死」（done:true 也通过）故未暴露，已改为断言「必须 reject 非 EOF」。
+- **R7-3（P2）peek 超时误判 502，504 分支不可达**：同 R7-2 根因，peek 期 keepalive 撑过预算 → abort 吞成 EOF → 走「空流」502，而「首帧超时」504 永不到达，违背 O16（TimeoutError→504），与竞速/正文超时的 504 口径不一致。修复后 peek 超时进 catch→504；idle 超时亦归 504（非一律 502）；`!firstObj` 分支补 peekTimedOut/取消守卫。
+- **R7-6（P3）grace 空串静默关早退**：`Number("")===0` 通过 `>=0` 守卫 → grace=0 → 早退宽限被静默禁用，全拒绝回合从「首 404+3s」退化到烧满 50s 预算（C3 numOption 空串须回退默认）。index 与 relay 两处 grace 解析加 `String(...).trim()!==""` 前置。
+
+**疑似项（机制已探针复现、触发未现网实测，一并防御性修复）**
+- **R7-4（P3）快 502 掩盖已落地真 404**：`chosen` 偏好非 404 → 同批快 502+真 404 时返 502、丢 lastRefusal、5xx 复位 streak，CF 抖动期冷却永不建立。修复：`chosen` 改为「非 404 且非 5xx」优先，其次真 404，最后兜底——5xx 不再掩盖池级 404 证据。
+- **R7-5（P3）200 头后纯 silence 永不冷却（R6-6 缺口）**：旧逻辑见 200 头即复位 streak，peek/正文超时不喂 → 「200 后挂死」池永不冷却，网关 502/504 放大无界。修复：200 头仅清冷却（利于恢复），streak 复位延后到**确认真实正文**（noteContent），200 后空回合（peek/正文超时、空流）喂 streak（noteEmpty）。两回合建立冷却、第三回合即时 429 零上游。
+- **R7-7（P3）200 非 JSON 正文被当助手答案（A1 变体假阳）**：CF 挑战 HTML（200 text/html）经 `{content:text}` 兜底被当成功正文。修复：非 SSE 200 须 JSON parse 成功或 `text/plain` 才取正文，否则 502 upstream_error。
+- **R7-8（P3）上游 [DONE] 不终止 sseEvents**：worker 发完 [DONE] 若不立刻关流（继续 keepalive），relay 读到 120s idle 超时 → 完整正文后补发 SSE error、无 [DONE]（成功翻失败）。修复：[DONE] 视为终止，yield 后 return。
+- **R7-9（P3）邀请码碰撞覆盖他人码文档**：`ensureProfile` 随机码直接 upsert `referralCodes/{code}`，撞已有码即覆盖他人 `{uid}`（丢奖励）。修复：写前 getDoc 查重，碰撞重生成（上限 8 次），自有码复用，超限失败关闭（绝不覆盖他人）。
+
+**复审无缺陷区**：冷却恢复边界（到期即恢复竞速、eager 不延长冷却、无永久挡死）、streak 双喂（404+纯超时单喂）、lastRefusal TTL×COOLDOWN 死区、tools 55s 透传/claim 跨 isolate 锁/firebase 续期+401 自愈/usage 窗口形状/catalog/authRefresh。
+
+测试 107 → **119**（+R7-1..R7-9 回归 + tools.test.mjs 新建）；自检 **258** 项通过；FFFD 0。0.2.8/0.2.9 修复全部保留。
+
 ## 0.2.9 — 2026-12-11
 
 0.2.8 装机后**真实网关聊天实测**暴露并修复一个边缘可用性缺陷（R6-6），非审计纸面项。

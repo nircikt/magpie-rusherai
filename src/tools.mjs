@@ -262,7 +262,16 @@ export async function modelsInfo({ models, ...ctx } = {}) {
 export async function ensureProfile({ idToken, uid, email, displayName, fetchImpl = fetch, signal }) {
   const existing = await getDoc({ path: `users/${uid}`, idToken, fetchImpl, signal })
   if (existing) return { profile: existing, created: false }
-  const code = makeReferralCode()
+  // R7-9: a random referral code can collide with an existing one; blindly upserting referralCodes/{code}
+  // would overwrite another user's {uid} and steal their future invites. Check existence and regenerate
+  // on collision (bounded); reuse a code already owned by this uid, never clobber a different owner.
+  let code = null
+  for (let attempt = 0; attempt < 8; attempt++) {
+    const candidate = makeReferralCode()
+    const holder = await getDoc({ path: `referralCodes/${candidate}`, idToken, fetchImpl, signal })
+    if (!holder || holder.uid === uid) { code = candidate; break }
+  }
+  if (!code) throw Object.assign(new Error("referral_code_collision: 无法生成唯一邀请码（已达重试上限）"), { status: 502 })
   const profile = initialProfile({ uid, email, displayName, referralCode: code })
   await patchDoc({ path: `users/${uid}`, fields: profile, idToken, fetchImpl, signal })
   await patchDoc({ path: `referralCodes/${code}`, fields: { uid, displayName: profile.displayName, photoURL: "", createdAt: profile.createdAt }, idToken, fetchImpl, signal })

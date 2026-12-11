@@ -163,10 +163,13 @@ test("aborting mid-stream releases a blocked read() instead of hanging", async (
   }), { status: 200, headers: { "content-type": "text/event-stream" } })
   const it = sseEvents(res, ctrl.signal)
   assert.equal(JSON.parse((await it.next()).value).choices[0].delta.content, "first")
-  const pending = it.next() // read() blocks: no more bytes
+  const pending = it.next().then(() => "resolved", (e) => "rejected:" + (e?.message ?? e)) // read() blocks
   ctrl.abort()
   const end = await Promise.race([pending, new Promise((r) => setTimeout(() => r("hung"), 1500))])
   assert.notEqual(end, "hung", "abort must settle the pending read promptly")
+  // R7-2: abort must PROPAGATE as a rejection, not be swallowed as a normal EOF ({done:true}) — the
+  // old test only checked "not hung", which a silent done:true also satisfied (cancel→fake success).
+  assert.match(String(end), /^rejected:/, "abort must reject the pending read, not resolve it as EOF")
 })
 
 test("the first refusal starts a short grace; a fast sibling 200 still wins", async () => {
@@ -529,4 +532,107 @@ test("consecutive PURE timeouts (no refusal on record) still establish cooldown 
   const t3 = await relay("https://x/v1/chat/completions", init)
   assert.equal(t3.status, 429, "cooldown verdict")
   assert.equal(calls, before, "third turn is the instant cached verdict — zero upstream calls")
+})
+
+test("a caller-cancelled turn must NOT feed the cooldown streak even when the host swallows AbortSignal (R7-1)", async () => {
+  // Host fetchImpl swallows the signal (C3/C5) and hangs; the user cancels before the budget, so the
+  // race ends via the deadline (timeout:true). Without the abort guard this fed streak=1 and two
+  // cancels could wrongly establish cooldown. A cancel is a 499, not an empty pool turn.
+  const state = { emptyStreak: 0, cooldownUntil: 0, lastRefusal: null }
+  const fetchImpl = () => new Promise(() => {}) // never settles, ignores abort
+  const relay = createRelay({ fetchImpl, options: { race: 1, rounds: 1, grace: 0, deadline: 1200 }, state })
+  const ac = new AbortController()
+  const init = { method: "POST", signal: ac.signal, body: JSON.stringify({ model: "sol", messages: [{ role: "user", content: "hi" }], stream: false }) }
+  setTimeout(() => ac.abort(new Error("user cancelled")), 100)
+  await assert.rejects(() => relay("https://x/v1/chat/completions", init), /user cancelled|aborted/)
+  assert.equal(state.emptyStreak, 0, "a cancelled turn must leave the streak untouched")
+  assert.equal(state.cooldownUntil, 0, "a cancelled turn must not establish cooldown")
+})
+
+// ---- R7 audit fixes --------------------------------------------------------------------------
+
+const keepaliveOnly = () => new Response(new ReadableStream({
+  start(c) { c.enqueue(new TextEncoder().encode(": keepalive\n\n")) }, // stays open, no data frame
+}), { status: 200, headers: { "content-type": "text/event-stream" } })
+
+test("a caller cancel during non-stream SSE aggregation propagates, not a 200 partial answer (R7-2)", async () => {
+  const fetchImpl = () => new Response(new ReadableStream({
+    start(c) { c.enqueue(new TextEncoder().encode(sse([{ choices: [{ delta: { content: "partial" } }] }]))) }, // then hangs
+  }), { status: 200, headers: { "content-type": "text/event-stream" } })
+  const relay = createRelay({ fetchImpl, options: { race: 1, rounds: 1, grace: 0, deadline: 5000 } })
+  const ac = new AbortController()
+  setTimeout(() => ac.abort(new Error("user cancelled")), 100)
+  const init = { method: "POST", signal: ac.signal, body: JSON.stringify({ model: "sol", messages: [{ role: "user", content: "hi" }], stream: false }) }
+  await assert.rejects(() => relay("https://x/v1/chat/completions", init), /user cancelled|aborted/)
+})
+
+test("peek timeout on a keepalive-only stream is a 504, not a 502 empty-stream (R7-3)", async () => {
+  const relay = createRelay({ fetchImpl: keepaliveOnly, options: { race: 1, rounds: 1, grace: 0, deadline: 1500 } })
+  const res = await relay("https://x/v1/chat/completions", chatInit({ model: "sol", messages: [{ role: "user", content: "hi" }], stream: true }))
+  assert.equal(res.status, 504, "a peek budget timeout must be 504 upstream_timeout, not 502 'empty stream'")
+})
+
+test("a fast 502 does not mask a settled pool 404 — refusal evidence kept (R7-4)", async () => {
+  const state = { emptyStreak: 0, cooldownUntil: 0, lastRefusal: null }
+  const fetchImpl = fakeFetch([jsonRes({ error: "cf jitter" }, 502), jsonRes({ error: "This model is unavailable for free. use a/b" }, 404)])
+  const relay = createRelay({ fetchImpl, options: { race: 2, rounds: 1, grace: 0, deadline: 3000 }, state })
+  const res = await relay("https://x/v1/chat/completions", chatInit({ model: "sol", messages: [{ role: "user", content: "hi" }], stream: false }))
+  assert.equal(res.status, 404, "the settled pool-level 404 outranks the transient 502")
+  assert.ok(state.lastRefusal, "the real refusal must be recorded, not discarded")
+  assert.equal(state.emptyStreak, 1, "the 404 feeds the cooldown streak")
+})
+
+test("200 header then keepalive-only silence cools down after two turns; third is the eager 429 (R7-5)", async () => {
+  const state = { emptyStreak: 0, cooldownUntil: 0, lastRefusal: null }
+  let calls = 0
+  const fetchImpl = () => { calls++; return keepaliveOnly() }
+  const relay = createRelay({ fetchImpl, options: { race: 1, rounds: 1, grace: 0, deadline: 1200 }, state })
+  const init = chatInit({ model: "sol", messages: [{ role: "user", content: "hi" }], stream: true })
+  const t1 = await relay("https://x/v1/chat/completions", init)
+  assert.ok(t1.status === 504 || t1.status === 502, "first 200-then-silence turn is an honest timeout/empty")
+  await relay("https://x/v1/chat/completions", init)
+  assert.ok(state.cooldownUntil > Date.now(), "second consecutive 200-then-silence turn establishes cooldown")
+  const before = calls
+  const t3 = await relay("https://x/v1/chat/completions", init)
+  assert.equal(t3.status, 429, "third turn is the instant eager cooldown verdict")
+  assert.equal(calls, before, "eager verdict makes zero upstream calls")
+})
+
+test("grace:'' keeps the default early-exit grace, not a silent 0 (R7-6)", async () => {
+  // race 3: first attempt a fast 404, two siblings hang. With the default grace the round returns at
+  // first-refusal + grace (~3 s); a silent grace=0 would burn the full 5 s budget (no early exit).
+  const fetchImpl = fakeFetch([jsonRes({ error: "unavailable" }, 404), () => new Promise(() => {}), () => new Promise(() => {})])
+  const relay = createRelay({ fetchImpl, options: { race: 3, rounds: 1, grace: "", deadline: 5000 } })
+  const t0 = Date.now()
+  const res = await relay("https://x/v1/chat/completions", chatInit({ model: "sol", messages: [{ role: "user", content: "hi" }], stream: false }))
+  const elapsed = Date.now() - t0
+  assert.equal(res.status, 404)
+  assert.ok(elapsed < 4500, `grace:'' must keep early-exit (~3000ms), not the full budget (elapsed ${elapsed}ms)`)
+})
+
+test("a 200 text/html body (CF challenge) is a 502, not assistant content (R7-7)", async () => {
+  const fetchImpl = () => new Response("<html><body>Just a moment... CF challenge</body></html>", { status: 200, headers: { "content-type": "text/html" } })
+  const relay = createRelay({ fetchImpl, options: { race: 1, rounds: 1, grace: 0, deadline: 3000 } })
+  const res = await relay("https://x/v1/chat/completions", chatInit({ model: "sol", messages: [{ role: "user", content: "hi" }], stream: false }))
+  assert.equal(res.status, 502, "a challenge HTML page must not be returned as a successful answer")
+})
+
+test("a 200 text/plain body is still accepted as content (R7-7)", async () => {
+  const fetchImpl = () => new Response("plain answer", { status: 200, headers: { "content-type": "text/plain" } })
+  const relay = createRelay({ fetchImpl, options: { race: 1, rounds: 1, grace: 0, deadline: 3000 } })
+  const res = await relay("https://x/v1/chat/completions", chatInit({ model: "sol", messages: [{ role: "user", content: "hi" }], stream: false }))
+  assert.equal(res.status, 200)
+  assert.equal((await res.json()).choices[0].message.content, "plain answer")
+})
+
+test("sseEvents terminates at [DONE] even if the socket stays open (R7-8)", async () => {
+  const res = new Response(new ReadableStream({
+    start(c) { c.enqueue(new TextEncoder().encode(sse([{ choices: [{ delta: { content: "hi" } }] }, "[DONE]"]))) }, // never closes
+  }), { status: 200, headers: { "content-type": "text/event-stream" } })
+  const it = sseEvents(res, undefined)
+  const first = await it.next()
+  assert.equal(JSON.parse(first.value).choices[0].delta.content, "hi")
+  const end = await Promise.race([it.next(), new Promise((r) => setTimeout(() => r("hung"), 1500))])
+  assert.notEqual(end, "hung", "[DONE] must terminate without waiting for the socket to close")
+  assert.equal(end.done, true)
 })

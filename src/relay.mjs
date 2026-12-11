@@ -235,7 +235,10 @@ async function raceUpstream({ fetchImpl, upstreamBody, signal, extraHeaders, wid
   // the relay persist lastRefusal / advance the cooldown streak and quote the real verdict instead
   // of a bare "no answer" timeout. Only when NOTHING real settled is it a genuine timeout.
   const withStatus = settledResults.filter((f) => f.status)
-  const chosen = withStatus.find((f) => f.status !== 404) ?? withStatus[0]
+  // R7-4: a specific actionable verdict (429/403/…) outranks the stochastic 404, but a transient 5xx
+  // must NOT mask a settled pool-level 404 — that would discard the shutdown evidence (lastRefusal +
+  // cooldown streak) during CF jitter. Prefer non-404 non-5xx, then a real 404, then anything left.
+  const chosen = withStatus.find((f) => f.status !== 404 && f.status < 500) ?? withStatus.find((f) => f.status === 404) ?? withStatus[0]
   if (chosen) return { status: chosen.status, text: chosen.text, retryAfter: chosen.retryAfter }
   if (deadlineHit) return { status: 0, timeout: true }
   throw settledResults[0]?.error ?? new Error("upstream unreachable")
@@ -296,8 +299,12 @@ export async function* sseEvents(res, signal) {
   let abortReject
   const aborted = new Promise((_, reject) => { abortReject = reject })
   const onAbort = () => {
-    reader.cancel?.().catch?.(() => {})
+    // R7-2: reject FIRST, then cancel. Web Streams cancel() synchronously resolves a pending read()
+    // to {done:true}; if cancel ran first, its microtask would win Promise.race and the abort would be
+    // swallowed as a normal EOF — a cancelled stream then reported as a successful "stop" (false
+    // positive, full usage billed). Rejecting first makes the aborted rejection win the race.
     abortReject?.(signal?.reason ?? new Error("aborted"))
+    reader.cancel?.().catch?.(() => {})
   }
   if (signal?.aborted) onAbort()
   else signal?.addEventListener("abort", onAbort, { once: true })
@@ -315,7 +322,12 @@ export async function* sseEvents(res, signal) {
         clearTimeout(idleTimer)
       }
       const { value, done } = readResult
-      if (done) break
+      if (done) {
+        // R7-2: cancel() can still resolve the read as done before the rejection settles; an aborted
+        // signal must never masquerade as a normal end-of-stream.
+        if (signal?.aborted) throw signal.reason ?? new Error("aborted")
+        break
+      }
       lastByte = Date.now()
       buffer += decoder.decode(value, { stream: true })
       const lines = buffer.split("\n")
@@ -325,7 +337,11 @@ export async function* sseEvents(res, signal) {
         if (!trimmed || trimmed.startsWith(":")) continue // keepalive: advances lastByte only
         if (!trimmed.startsWith("data:")) continue
         const payload = trimmed.slice(5).trim()
-        if (!payload || payload === "[DONE]") continue
+        if (!payload) continue
+        // R7-8: [DONE] terminates the stream. A worker that keeps the socket open after [DONE]
+        // (keepalive) must not drag this into the 120 s idle timeout and flip a complete answer into
+        // a failure (SSE error event, no [DONE]).
+        if (payload === "[DONE]") return
         lastData = Date.now()
         yield payload
       }
@@ -426,11 +442,20 @@ export function createRelay({ fetchImpl, options = {}, state }) {
     }
     const raceWidth = cooling ? 1 : Math.min(8, Math.max(1, Number(options.race) || RACE_WIDTH))
     const raceRounds = cooling ? 1 : Math.min(3, Math.max(1, Number(options.rounds) || RACE_ROUNDS))
-    const graceMs = cooling ? 0 : Math.max(0, Number(options.grace) >= 0 ? Number(options.grace) : EARLY_EXIT_GRACE_MS)
+    // R7-6: an empty-string grace (user cleared the option) must fall back to the default, not
+    // silently become 0 (Number("")===0 passes >=0) and disable early-exit (C3 numOption empty-string).
+    const graceMs = cooling ? 0 : Math.max(0, String(options.grace ?? "").trim() !== "" && Number(options.grace) >= 0 ? Number(options.grace) : EARLY_EXIT_GRACE_MS)
     // Hard wall-clock budget for the whole turn. A host probe gives up at 60 s and then knows
     // nothing; finishing inside that window turns "no answer" into the real upstream verdict.
     const budgetMs = Math.max(1_000, Number(options.deadline) || DEADLINE_MS)
     const deadlineAt = Date.now() + budgetMs
+    // R7-5: a 200 HEADER alone is not a success. A pool that answers 200 then drips only keepalive must
+    // still cool down, else the gateway's 502/504 amplification runs unbounded (the R6-6 gap for the
+    // "200-then-silence" shape). Reset the streak only when real content is confirmed (noteContent) and
+    // feed it on a 200-then-empty turn (noteEmpty); clearing cooldown on the header lets a recovering
+    // pool resume immediately.
+    const noteContent = () => { if (st.emptyStreak !== 0 || st.cooldownUntil !== 0) { st.emptyStreak = 0; st.cooldownUntil = 0; persist() } }
+    const noteEmpty = () => { if (!cooling) { st.emptyStreak += 1; if (st.emptyStreak >= 2) { st.cooldownUntil = Date.now() + COOLDOWN_MS; st.emptyStreak = 0 }; persist() } }
     let res
     for (let round = 1; round <= raceRounds; round++) {
       const remaining = deadlineAt - Date.now()
@@ -447,7 +472,7 @@ export function createRelay({ fetchImpl, options = {}, state }) {
         await new Promise((r) => setTimeout(r, RETRY_DELAY_MS))
         continue
       }
-      if (raced.res) { res = raced.res; st.emptyStreak = 0; st.cooldownUntil = 0; persist(); break }
+      if (raced.res) { res = raced.res; st.cooldownUntil = 0; persist(); break } // R7-5: streak reset deferred to confirmed content (noteContent)
       if (raced.timeout) break
       let payload
       try { payload = JSON.parse(raced.text) } catch { payload = { error: raced.text } }
@@ -474,6 +499,11 @@ export function createRelay({ fetchImpl, options = {}, state }) {
       return errorResponseOf(apiError)
     }
     if (!res) {
+      // R7-1: a caller cancellation is NOT an empty pool turn. When the host fetchImpl swallows the
+      // AbortSignal (C3/C5), a user cancel that lands before the budget still ends the race via the
+      // deadline (timeout:true) — without this guard it would feed the cooldown streak and two cancels
+      // could wrongly shut the pool. Propagate the cancel like the body/peek paths (547/591/630).
+      if (init?.signal?.aborted) throw init.signal.reason ?? new Error("aborted")
       // Nothing came back in time. Report the deadline, and attach the last real upstream
       // refusal (with its timestamp) so the caller learns why instead of "no answer".
       const fresh = st.lastRefusal && Date.now() - st.lastRefusal.at < REFUSAL_TTL_MS
@@ -545,19 +575,33 @@ export function createRelay({ fetchImpl, options = {}, state }) {
         text = await res.text().catch(() => "")
       }
       if (init?.signal?.aborted) throw init.signal.reason ?? new Error("aborted")
-      if (bodyTimedOut) return errorResponseOf(new ApiError(504, CODES_TIMEOUT, "上游正文读取超时"))
+      if (bodyTimedOut) { noteEmpty(); return errorResponseOf(new ApiError(504, CODES_TIMEOUT, "上游正文读取超时")) } // R7-5: 200-then-silence feeds cooldown
       if (bodyFailed) return errorResponseOf(asApiError(502, bodyFailed))
       let payload
-      try { payload = JSON.parse(text) } catch { payload = { content: text } }
+      let parsed = true
+      try { payload = JSON.parse(text) } catch { parsed = false }
+      if (!parsed) {
+        // R7-7: a non-JSON 200 body (e.g. a Cloudflare challenge HTML page) is NOT an assistant answer.
+        // The old `{content:text}` fallback returned the challenge page as a successful completion (A1
+        // variant false positive). Only accept raw text when upstream declared text/plain; anything
+        // else (text/html, unknown) is an upstream error.
+        if (contentType.includes("text/plain")) {
+          payload = { content: text }
+        } else {
+          return errorResponseOf(new ApiError(502, "upstream_error", `上游返回非 JSON 正文（${contentType || "未知类型"}），疑似挑战页/错误页`))
+        }
+      }
       const content = extractText(payload) || (typeof payload?.content === "string" ? payload.content : "")
       if (!content) {
         const err = upstreamError(200, payload)
         if (err.code === "invalid_request" && !payload?.error && !payload?.code) {
           // genuinely empty answer — say so instead of returning silence
+          noteEmpty() // R7-5
           return errorResponseOf(new ApiError(502, "upstream_error", "上游返回空内容"))
         }
         return errorResponseOf(err)
       }
+      noteContent() // R7-5: real content confirmed — now reset the empty-turn streak
       const usage = extractUsage(payload) ?? estimateUsage(upstreamBody.messages, content)
       if (!wantStream) return openAiJson({ id, model, content, usage, created })
       return syntheticStream({ id, model, content, usage, created })
@@ -591,8 +635,12 @@ export function createRelay({ fetchImpl, options = {}, state }) {
         if (init?.signal?.aborted) throw error
         truncated = true
       } finally { clearTimeout(bodyTimer) }
+      // R7-2: a caller cancellation is never a partial answer — propagate it even if the loop ended
+      // via EOF (parity with the JSON body path; the catch above handles the throwing case).
+      if (init?.signal?.aborted) throw init.signal.reason ?? new Error("aborted")
       if (errRes) return errRes
-      if (!content) return errorResponseOf(new ApiError(502, "upstream_error", "上游流为空"))
+      if (!content) { noteEmpty(); return errorResponseOf(new ApiError(502, "upstream_error", "上游流为空")) } // R7-5
+      noteContent() // R7-5
       return openAiJson({ id, model, content, usage: usage ?? estimateUsage(upstreamBody.messages, content), created, finishReason: truncated ? "length" : "stop", truncated })
     }
 
@@ -628,12 +676,23 @@ export function createRelay({ fetchImpl, options = {}, state }) {
       clearTimeout(peekTimer)
       await events.return?.().catch?.(() => {})
       if (init?.signal?.aborted) throw error
-      if (peekTimedOut) return errorResponseOf(new ApiError(504, CODES_TIMEOUT, "上游首帧超时（只有 keepalive，无正文）"))
+      if (peekTimedOut) { noteEmpty(); return errorResponseOf(new ApiError(504, CODES_TIMEOUT, "上游首帧超时（只有 keepalive，无正文）")) } // R7-5
+      // R7-3: an idle timeout during the peek is a TIMEOUT (504), not a transport failure (502) —
+      // O16 cross-path parity with the race/body timeouts. A real socket reset stays 502.
+      if (/idle timeout/i.test(String(error?.message ?? error))) {
+        noteEmpty() // R7-5
+        return errorResponseOf(new ApiError(504, CODES_TIMEOUT, "上游首帧空闲超时（只有 keepalive，无正文）"))
+      }
       return errorResponseOf(asApiError(502, error))
     }
     clearTimeout(peekTimer)
     if (!firstObj) {
       await events.return?.().catch?.(() => {})
+      // R7-3: defensive parity — if the peek budget fired or the caller cancelled, report that real
+      // reason instead of a misleading "empty stream" 502 (the abort path normally throws above).
+      if (init?.signal?.aborted) throw init.signal.reason ?? new Error("aborted")
+      if (peekTimedOut) { noteEmpty(); return errorResponseOf(new ApiError(504, CODES_TIMEOUT, "上游首帧超时（只有 keepalive，无正文）")) } // R7-5
+      noteEmpty() // R7-5: 200 header then an empty stream is still an empty pool turn
       return errorResponseOf(new ApiError(502, "upstream_error", "上游流没有返回任何内容"))
     }
     if (!extractText(firstObj)) {
@@ -689,6 +748,7 @@ export function createRelay({ fetchImpl, options = {}, state }) {
       },
       cancel() { events.return?.().catch?.(() => {}); res.body?.cancel?.().catch?.(() => {}) },
     })
+    noteContent() // R7-5: the peek confirmed a real first content frame — reset the empty-turn streak
     return new Response(stream, {
       status: 200,
       headers: {
