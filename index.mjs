@@ -46,6 +46,11 @@ export const RusherAIPlugin = async (ctx = {}, options = {}) => {
     rounds: Number(options?.rounds) || undefined,
     // Grace after the first refusal for a sibling 200 to land (ms). 0 disables early exit.
     grace: String(options?.grace ?? "").trim() !== "" && Number.isFinite(Number(options?.grace)) && Number(options?.grace) >= 0 ? Number(options.grace) : undefined,
+    // R15-1 (entry-point half): a real verdict must end the round even when one sibling stays silent.
+    // Passed through explicitly, with the same empty-string fallback as grace. 0 = operator disables.
+    // Without this the factory's default relay never sees VERDICT_CEILING_MS and still waits out the
+    // 90 s inner TTFB timer — the defect the 0.2.21 tests missed by calling createRelay directly.
+    ceiling: String(options?.ceiling ?? "").trim() !== "" && Number.isFinite(Number(options?.ceiling)) && Number(options?.ceiling) >= 0 ? Number(options.ceiling) : undefined,
     // Hard per-turn budget; must answer before the host probe gives up (60 s), otherwise the
     // host can only say "no answer" instead of the pool's real verdict. Guard against ≤0 / NaN.
     deadline: Number.isFinite(Number(options?.deadline)) && Number(options.deadline) > 0 ? Number(options.deadline) : undefined,
