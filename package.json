@@ -1,6 +1,6 @@
 {
   "name": "magpie-rusherai",
-  "version": "0.2.19",
+  "version": "0.2.20",
   "description": "RusherAI (rusherai.com) reverse-proxy provider for magpie: free GPT/Claude/GLM/Kimi pool + weekly allowance tools",
   "type": "module",
   "main": "./index.mjs",
@@ -36,10 +36,10 @@
     },
     "maxConcurrency": 3,
     "options": {
-      "race": 3,
+      "race": 8,
       "rounds": 1,
       "grace": 3000,
-      "deadline": 50000,
+      "deadline": 105000,
       "thinking": false,
       "deepSearch": false
     }
