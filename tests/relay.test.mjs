@@ -969,3 +969,74 @@ test("the default race width is 8 — the biggest lever on getting any answer at
   await relay("https://x/v1/chat/completions", chatInit({ model: "sol", messages: [{ role: "user", content: "hi" }], stream: false }))
   assert.equal(fetchImpl.calls.length, 8, "default width must be 8, not 3")
 })
+
+// ---- R15-1: one silent branch must not hold the whole turn -------------------------------
+// Measured before the fix: seven siblings settled a real pool refusal at 80 ms while ONE branch
+// never answered, and the turn ran to the 90 s TTFB ceiling anyway (probe elapsedMs 90002; the live
+// routing log says status=429 ms=90009). The gateway reads 429 as rate-limiting, retries 4-5 hops,
+// and the user waits 240 s (usage.jsonl: status=499 ms=239993 — a real cancel).
+const POOL_REFUSAL = JSON.stringify({
+  error: "This model is unavailable for free. The paid version is available now - use this slug instead: the AI service/the AI service-5.5-flash-preview",
+})
+const silent = () => new Promise(() => {}) // accepted the connection, then sat mute
+
+test("a real refusal plus one silent branch ends the turn at the verdict ceiling, not the TTFB timer (R15-1)", async () => {
+  let call = 0
+  const fetchImpl = async () => {
+    call += 1
+    if (call <= 7) return new Response(POOL_REFUSAL, { status: 404, headers: { "content-type": "application/json" } })
+    return silent()
+  }
+  const relay = createRelay({ fetchImpl, options: { race: 8, ceiling: 60, deadline: 60_000 }, state: freshState() })
+  const t0 = Date.now()
+  const res = await relay("https://x/v1/chat/completions", chatInit({ model: "sol", messages: [{ role: "user", content: "hi" }], stream: false }))
+  const elapsed = Date.now() - t0
+  assert.equal(call, 8, "all eight branches must still be fired")
+  assert.equal(res.status, 429, "the pool refusal must still be reported")
+  assert.equal((await res.json()).error.code, "rate_limited")
+  assert.ok(elapsed < 5_000, `the round must end at the ceiling, not wait out the TTFB timer (took ${elapsed} ms)`)
+})
+
+test("the ceiling must NOT fire while no real verdict has settled (R15-1)", async () => {
+  // Eight mute branches prove nothing about the round: a slow 200 may still be on its way, so the
+  // ceiling must stay out of it and the turn has to wait out the budget instead.
+  const fetchImpl = silent
+  const relay = createRelay({ fetchImpl, options: { race: 8, ceiling: 60, deadline: 1_200 }, state: freshState() })
+  const t0 = Date.now()
+  const res = await relay("https://x/v1/chat/completions", chatInit({ model: "sol", messages: [{ role: "user", content: "hi" }], stream: false }))
+  const elapsed = Date.now() - t0
+  assert.ok(elapsed >= 1_000, `an unsettled batch must wait out the budget, got ${elapsed} ms`)
+  assert.ok([429, 502, 504].includes(res.status), `expected a timeout verdict, got ${res.status}`)
+})
+
+test("a transient 5xx is not a verdict, so it must not arm the ceiling (R15-1)", async () => {
+  // A 5xx says "this attempt broke", not "this round is lost" — arming the ceiling on it would
+  // abandon a healthy sibling whose 200 lands at 37-61 s (the very regression R14-4 fixed).
+  let call = 0
+  const fetchImpl = async () => {
+    call += 1
+    if (call <= 7) return new Response("bad gateway", { status: 502 })
+    return silent()
+  }
+  const relay = createRelay({ fetchImpl, options: { race: 8, ceiling: 60, deadline: 1_200 }, state: freshState() })
+  const t0 = Date.now()
+  await relay("https://x/v1/chat/completions", chatInit({ model: "sol", messages: [{ role: "user", content: "hi" }], stream: false }))
+  const elapsed = Date.now() - t0
+  assert.ok(elapsed >= 1_000, `a 5xx-only batch must not be cut short, got ${elapsed} ms`)
+})
+
+test("ceiling 0 disables the early end, so the silent branch is waited out (R15-1)", async () => {
+  // The option is a real switch: an operator who prefers the old patience keeps it, and an empty
+  // string falls back to the default rather than silently becoming 0 (C3 numOption trap).
+  let call = 0
+  const fetchImpl = async () => {
+    call += 1
+    if (call <= 7) return new Response(POOL_REFUSAL, { status: 404, headers: { "content-type": "application/json" } })
+    return silent()
+  }
+  const relay = createRelay({ fetchImpl, options: { race: 8, ceiling: 0, deadline: 1_200 }, state: freshState() })
+  const t0 = Date.now()
+  await relay("https://x/v1/chat/completions", chatInit({ model: "sol", messages: [{ role: "user", content: "hi" }], stream: false }))
+  const elapsed = Date.now() - t0
+  assert.ok(elapsed >= 1_000, `ceiling 0 must not end the round early, got ${elapsed} ms`)
+})

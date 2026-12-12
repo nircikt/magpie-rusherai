@@ -45,6 +45,18 @@ const MAX_RETRY_AFTER_S = 60
 // aborted and the real refusal is returned. Keeps the "one 200 in the batch wins" property
 // while cutting a fully-refused turn from ~50 s to ~first-404 + grace.
 const EARLY_EXIT_GRACE_MS = 3_000
+// R15-1: a SINGLE stuck branch used to hold the whole turn to the 90 s TTFB ceiling even after
+// seven siblings had already returned the pool's real refusal. Measured both ways:
+//   probe  (7x real 404 at 80 ms + 1 silent sibling) -> elapsedMs 90002
+//   live   routing log                               -> status=429 ms=90009
+// The grace window could not save it either: it only arms once EVERY attempt has settled, so one
+// silent socket disabled it entirely. The cost lands on the user, because the gateway reads the
+// 429 as rate-limiting and retries (`again=2000`), so four to five hops later the turn is 240 s
+// long: usage.jsonl has `status=499 ms=239993` — a real user cancelling mid-flight.
+// A 200 has never been measured past 61 s (see DEADLINE_MS below), so once a REAL refusal is on
+// record and the turn is older than this ceiling, a branch still silent cannot be the winning 200:
+// it is a dead socket. End the round there instead of waiting out the TTFB timer.
+const VERDICT_CEILING_MS = 70_000  // measured 200 ceiling 61 s + 9 s margin
 // R14-9: this used to be 50 s, which COLLIDED with the gateway's own default 1m patience: the gateway
 // judged 504 at ms=50003/50007 (routing log) at the exact moment our budget expired, so our structured
 // diagnosis never reached the caller and the turn was recorded as a bare timeout. Worse, upstream TTFB
@@ -170,14 +182,14 @@ function completionChunk(model, delta, id, created) {
 // short grace window: if no sibling produces a 200 in time, all in-flight requests are aborted
 // and the real refusal is returned instead of waiting out the whole 50 s budget. Nothing is
 // replayed after bytes reached the client, and no answer is ever invented.
-async function raceUpstream({ fetchImpl, upstreamBody, signal, extraHeaders, width = RACE_WIDTH, budgetMs = 0, graceMs = 0 }) {
+async function raceUpstream({ fetchImpl, upstreamBody, signal, extraHeaders, width = RACE_WIDTH, budgetMs = 0, graceMs = 0, ceilingMs = VERDICT_CEILING_MS }) {
   const controllers = []
   const unlinks = []
   const settledResults = []
   let winner = null
   let winnerCtrl = null
   let deadlineHit = false
-  let releaseFirst, releaseWinner, releaseDeadline, graceTimer, deadlineTimer
+  let releaseFirst, releaseWinner, releaseDeadline, graceTimer, deadlineTimer, ceilingTimer
   const firstFailure = new Promise((r) => { releaseFirst = r })
   const winnerSignal = new Promise((r) => { releaseWinner = r })
   const deadlineSignal = new Promise((r) => { releaseDeadline = r })
@@ -189,6 +201,18 @@ async function raceUpstream({ fetchImpl, upstreamBody, signal, extraHeaders, wid
       releaseFirst()
       releaseDeadline()
     }, budgetMs)
+    // R15-1: end the round as soon as a REAL refusal is on record and the measured 200 ceiling has
+    // passed. Only non-5xx verdicts count: a transient 5xx says nothing about this round, and with
+    // no verdict at all the round must keep waiting (a silent batch may still be a slow 200).
+    if (ceilingMs > 0) {
+      ceilingTimer = setTimeout(() => {
+        if (!settledResults.some((f) => f.status > 0 && f.status < 500)) return
+        if (winner) return
+        for (const ac of controllers) if (!ac.signal.aborted) ac.abort(new Error("verdict reached; silent branches abandoned"))
+        releaseFirst()
+        releaseDeadline()
+      }, Math.min(ceilingMs, budgetMs))
+    }
   }
 
   const open = () => {
@@ -256,6 +280,7 @@ async function raceUpstream({ fetchImpl, upstreamBody, signal, extraHeaders, wid
     if (!winner && !deadlineHit) abortLosers(null)
   } finally {
     if (deadlineTimer) clearTimeout(deadlineTimer)
+    if (ceilingTimer) clearTimeout(ceilingTimer)
     if (graceTimer) clearTimeout(graceTimer)
     for (const unlink of unlinks) unlink()
   }
@@ -576,6 +601,8 @@ export function createRelay({ fetchImpl, options = {}, state }) {
     // R7-6: an empty-string grace (user cleared the option) must fall back to the default, not
     // silently become 0 (Number("")===0 passes >=0) and disable early-exit (C3 numOption empty-string).
     const graceMs = cooling ? 0 : Math.max(0, String(options.grace ?? "").trim() !== "" && Number(options.grace) >= 0 ? Number(options.grace) : EARLY_EXIT_GRACE_MS)
+    // R15-1: same empty-string rule as grace. 0 disables the ceiling (wait out the TTFB timer).
+    const ceilingMs = cooling ? 0 : Math.max(0, String(options.ceiling ?? "").trim() !== "" && Number(options.ceiling) >= 0 ? Number(options.ceiling) : VERDICT_CEILING_MS)
     // Hard wall-clock budget for the whole turn. A host probe gives up at 60 s and then knows
     // nothing; finishing inside that window turns "no answer" into the real upstream verdict.
     const budgetMs = Math.max(1_000, Number(options.deadline) || DEADLINE_MS)
@@ -620,7 +647,7 @@ export function createRelay({ fetchImpl, options = {}, state }) {
       if (remaining <= 500) break
       let raced
       try {
-        raced = await raceUpstream({ fetchImpl, upstreamBody, signal: callerSignal, width: raceWidth, budgetMs: remaining, graceMs })
+        raced = await raceUpstream({ fetchImpl, upstreamBody, signal: callerSignal, width: raceWidth, budgetMs: remaining, graceMs, ceilingMs })
       } catch (error) {
         if (callerSignal?.aborted) throw error
         // R4-1: every attempt failing at the transport layer (ECONNREFUSED / DNS / reset) used to
