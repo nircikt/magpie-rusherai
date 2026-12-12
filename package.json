@@ -50,4 +50,3 @@
     "check": "node scripts/check.mjs"
   }
 }
-
