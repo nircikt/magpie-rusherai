@@ -1,6 +1,6 @@
 {
   "name": "magpie-rusherai",
-  "version": "0.2.25",
+  "version": "0.2.26",
   "description": "RusherAI (rusherai.com) reverse-proxy provider for magpie: free GPT/Claude/GLM/Kimi pool + weekly allowance tools",
   "type": "module",
   "main": "./index.mjs",
@@ -26,7 +26,7 @@
   ],
   "magpie": {
     "name": "RusherAI",
-    "icon": "data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAxMjggMTI4Ij48ZGVmcz48bGluZWFyR3JhZGllbnQgaWQ9ImciIHgxPSIwIiB5MT0iMCIgeDI9IjEiIHkyPSIxIj48c3RvcCBvZmZzZXQ9IjAiIHN0b3AtY29sb3I9IiMyMmQzZWUiLz48c3RvcCBvZmZzZXQ9IjEiIHN0b3AtY29sb3I9IiM4YjVjZjYiLz48L2xpbmVhckdyYWRpZW50PjwvZGVmcz48cmVjdCB3aWR0aD0iMTI4IiBoZWlnaHQ9IjEyOCIgcng9IjI4IiBmaWxsPSIjMDkwZDBiIi8+PHBhdGggZD0iTTM0IDk2VjMyaDMwYzE0IDAgMjQgOSAyNCAyMiAwIDktNSAxNi0xMyAxOWwxNiAyM0g3Mkw1OCA3NmgtOHYyMHoiIGZpbGw9InVybCgjZykiLz48Y2lyY2xlIGN4PSI5OCIgY3k9IjMwIiByPSI2IiBmaWxsPSIjMjJkM2VlIi8+PC9zdmc+",
+    "icon": "data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCA2NCA2NCI+CiAgPGRlZnM+CiAgICA8bGluZWFyR3JhZGllbnQgaWQ9InNoaW1tZXIiIHgxPSI4IiB5MT0iNCIgeDI9IjU2IiB5Mj0iNjAiIGdyYWRpZW50VW5pdHM9InVzZXJTcGFjZU9uVXNlIj4KICAgICAgPHN0b3Agb2Zmc2V0PSIwIiBzdG9wLWNvbG9yPSIjZGVmZjY2IiAvPgogICAgICA8c3RvcCBvZmZzZXQ9IjEiIHN0b3AtY29sb3I9IiM4ZmNmMjEiIC8+CiAgICA8L2xpbmVhckdyYWRpZW50PgogIDwvZGVmcz4KICA8cmVjdCB3aWR0aD0iNjQiIGhlaWdodD0iNjQiIHJ4PSIxNiIgZmlsbD0idXJsKCNzaGltbWVyKSIgLz4KICA8cGF0aCBkPSJNMzIgN2MyLjUgMTMuNCA1LjggMTguNyAxOS4yIDIxLjItMTMuNCAyLjUtMTYuNyA3LjgtMTkuMiAyMS4yLTIuNS0xMy40LTUuOC0xOC43LTE5LjItMjEuMkMyNi4yIDI1LjcgMjkuNSAyMC40IDMyIDdaIiBmaWxsPSIjMGEwZTBiIiAvPgo8L3N2Zz4K",
     "providers": {
       "rusherai": {
         "id": "rusherai",
