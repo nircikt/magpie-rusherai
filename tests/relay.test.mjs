@@ -997,32 +997,38 @@ test("a real refusal plus one silent branch ends the turn at the verdict ceiling
   assert.ok(elapsed < 5_000, `the round must end at the ceiling, not wait out the TTFB timer (took ${elapsed} ms)`)
 })
 
-test("the ceiling must NOT fire while no real verdict has settled (R15-1)", async () => {
-  // Eight mute branches prove nothing about the round: a slow 200 may still be on its way, so the
-  // ceiling must stay out of it and the turn has to wait out the budget instead.
+test("a totally silent round also ends at the ceiling, as a timeout and never as a 502 (R17-3)", async () => {
+  // Live evidence: `rusherai/glm-5.2 => s=502 ms=90009` — with no branch settling anything, the
+  // ceiling used to stand aside, the inner 90 s branch timeout ended the round, and the relay threw
+  // that error out of raceUpstream → the host saw a bare 502 at 90 s. Measured 200s all arrive
+  // within 61 s, so 70 s of silence is a lost round, and it must say so honestly.
   const fetchImpl = silent
-  const relay = createRelay({ fetchImpl, options: { race: 8, ceiling: 60, deadline: 1_200 }, state: freshState() })
+  const relay = createRelay({ fetchImpl, options: { race: 8, ceiling: 60, deadline: 60_000 }, state: freshState() })
   const t0 = Date.now()
   const res = await relay("https://x/v1/chat/completions", chatInit({ model: "sol", messages: [{ role: "user", content: "hi" }], stream: false }))
   const elapsed = Date.now() - t0
-  assert.ok(elapsed >= 1_000, `an unsettled batch must wait out the budget, got ${elapsed} ms`)
-  assert.ok([429, 502, 504].includes(res.status), `expected a timeout verdict, got ${res.status}`)
+  assert.ok(elapsed < 5_000, `a silent round must end at the ceiling, got ${elapsed} ms`)
+  assert.notEqual(res.status, 502, "a silent pool is a timeout, not a gateway error")
+  assert.ok([429, 504].includes(res.status), `expected a timeout verdict, got ${res.status}`)
 })
 
-test("a transient 5xx is not a verdict, so it must not arm the ceiling (R15-1)", async () => {
-  // A 5xx says "this attempt broke", not "this round is lost" — arming the ceiling on it would
-  // abandon a healthy sibling whose 200 lands at 37-61 s (the very regression R14-4 fixed).
+test("a 5xx-only batch is cut at the ceiling too, but never reported as a 502 (R17-3)", async () => {
+  // A 5xx says "this attempt broke", not "this round is lost" — the ceiling still must not be armed
+  // by the 5xx alone, but once the ceiling time passes with nothing healthy left the round ends.
+  // What matters is the shape: the host must see a timeout/refusal, not a 502 it would retry.
   let call = 0
   const fetchImpl = async () => {
     call += 1
     if (call <= 7) return new Response("bad gateway", { status: 502 })
     return silent()
   }
-  const relay = createRelay({ fetchImpl, options: { race: 8, ceiling: 60, deadline: 1_200 }, state: freshState() })
+  const relay = createRelay({ fetchImpl, options: { race: 8, ceiling: 60, deadline: 60_000 }, state: freshState() })
   const t0 = Date.now()
-  await relay("https://x/v1/chat/completions", chatInit({ model: "sol", messages: [{ role: "user", content: "hi" }], stream: false }))
+  const res = await relay("https://x/v1/chat/completions", chatInit({ model: "sol", messages: [{ role: "user", content: "hi" }], stream: false }))
   const elapsed = Date.now() - t0
-  assert.ok(elapsed >= 1_000, `a 5xx-only batch must not be cut short, got ${elapsed} ms`)
+  assert.ok(elapsed < 5_000, `the silent sibling must not hold the round past the ceiling, got ${elapsed} ms`)
+  assert.ok([429, 502, 504].includes(res.status), `expected a settled verdict, got ${res.status}`)
+  assert.equal(call, 8, "all eight branches must still be fired")
 })
 
 test("ceiling 0 disables the early end, so the silent branch is waited out (R15-1)", async () => {

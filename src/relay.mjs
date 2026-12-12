@@ -189,6 +189,7 @@ async function raceUpstream({ fetchImpl, upstreamBody, signal, extraHeaders, wid
   let winner = null
   let winnerCtrl = null
   let deadlineHit = false
+  let ceilingHit = false
   let releaseFirst, releaseWinner, releaseDeadline, graceTimer, deadlineTimer, ceilingTimer
   const firstFailure = new Promise((r) => { releaseFirst = r })
   const winnerSignal = new Promise((r) => { releaseWinner = r })
@@ -202,13 +203,20 @@ async function raceUpstream({ fetchImpl, upstreamBody, signal, extraHeaders, wid
       releaseDeadline()
     }, budgetMs)
     // R15-1: end the round as soon as a REAL refusal is on record and the measured 200 ceiling has
-    // passed. Only non-5xx verdicts count: a transient 5xx says nothing about this round, and with
-    // no verdict at all the round must keep waiting (a silent batch may still be a slow 200).
+    // passed. Only non-5xx verdicts count: a transient 5xx says nothing about this round.
     if (ceilingMs > 0) {
       ceilingTimer = setTimeout(() => {
-        if (!settledResults.some((f) => f.status > 0 && f.status < 500)) return
         if (winner) return
-        for (const ac of controllers) if (!ac.signal.aborted) ac.abort(new Error("verdict reached; silent branches abandoned"))
+        ceilingHit = true
+        const hasVerdict = settledResults.some((f) => f.status > 0 && f.status < 500)
+        // R17-3: a round with NO verdict at all is ended here too. Measured 200s arrive within 61 s,
+        // so 70 s of total silence is not a slow success — without this the inner 90 s branch timeout
+        // was the only thing that ended the turn and the relay then reported a 502 at 90 s
+        // (live: `rusherai/glm-5.2 => s=502 ms=90009`) instead of an honest pool timeout.
+        for (const ac of controllers) {
+          if (ac.signal.aborted) continue
+          ac.abort(new Error(hasVerdict ? "verdict reached; silent branches abandoned" : "free pool stayed silent past the ceiling"))
+        }
         releaseFirst()
         releaseDeadline()
       }, Math.min(ceilingMs, budgetMs))
@@ -295,7 +303,18 @@ async function raceUpstream({ fetchImpl, upstreamBody, signal, extraHeaders, wid
   // cooldown streak) during CF jitter. Prefer non-404 non-5xx, then a real 404, then anything left.
   const chosen = withStatus.find((f) => f.status !== 404 && f.status < 500) ?? withStatus.find((f) => f.status === 404) ?? withStatus[0]
   if (chosen) return { status: chosen.status, text: chosen.text, retryAfter: chosen.retryAfter }
-  if (deadlineHit) return { status: 0, timeout: true }
+  // R17-3: nothing settled with a status. Distinguish "nobody answered in time" from a real transport
+  // failure: the first is a TIMEOUT (504/429 with the pool verdict), the second a 502. Collapsing the
+  // timeout into `throw settledResults[0].error` reported a bare 502 at 90 s for a silent pool.
+  const timeoutLike = (e) => {
+    const name = String(e?.name ?? "")
+    const msg = String(e?.message ?? "")
+    return name === "TimeoutError" || name === "AbortError" || /TTFB timeout|budget spent|past the ceiling|silent branches abandoned|timed?\s?out/i.test(msg)
+  }
+  const allTimedOut = settledResults.length > 0 && settledResults.every((f) => f.status === 0 && timeoutLike(f.error))
+  // `ceilingHit` with an EMPTY settled list is the silent-pool case: the fetchImpl had not settled a
+  // single branch when the ceiling ended the round, so there is nothing to quote and nothing to throw.
+  if (deadlineHit || ceilingHit || allTimedOut) return { status: 0, timeout: true }
   throw settledResults[0]?.error ?? new Error("upstream unreachable")
 }
 
