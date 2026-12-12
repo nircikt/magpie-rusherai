@@ -1,3 +1,5 @@
+# Changelog
+
 ## 0.2.24 — 2026-12-12
 
 - R17-7：把两种同文案拒绝拆开。「`unavailable for free` + `paid version is available now - use this slug instead`」
