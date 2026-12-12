@@ -42,7 +42,17 @@ const MODEL_ONLY = /model is unavailable|model_not_found|model_not_supported|uns
 // 404 made magpie SHELF the model, which removes even that ~3% chance for the whole shelve window —
 // the single most frequent path (~91% of turns) was actively suppressing the only wins available.
 // It is a capacity verdict, not a missing model: report a short, retryable 429 and keep the model live.
-const POOL_CAPACITY = /unavailable for free|not available for free|paid version is available/i
+const POOL_CAPACITY = /unavailable for free|not available for free/i
+// R17-7: two different refusals share the same opening words, and they must not share a verdict.
+//   "This model is unavailable for free."                                  → pool capacity: stochastic
+//                                                                            (measured ~3% answer 200)
+//   "This model is unavailable for free. The paid version is available
+//    now - use this slug instead: X"                                       → this model is paid-only
+// Production routing (2026-12-12 19:18–19:21) showed the second kind spending three tries of 51 s / 70 s /
+// 53 s and a fourth host retry before the caller gave up at 199 997 ms with 499 canceled — every single
+// attempt carrying the same paid-only hint, so no attempt could ever have won. That is a model-level
+// verdict (shelve this model, keep the account), not capacity. Checked BEFORE POOL_CAPACITY.
+const PAID_ONLY = /paid version is available|use this slug instead/i
 const AUTH_FAIL = /invalid_token|invalid_grant|invalid_id_token|unauthorized|token_expired|api[_ ]?key[_ ]?not[_ ]?valid/i
 // R12: the worker also reports exhaustion with SPACES ("quota exhausted for today", "quota exceeded",
 // "balance exhausted") in a 200 envelope. Only the underscore spellings were recognised, so those
@@ -57,6 +67,19 @@ const BROKE = /insufficient[_ ](?:balance|credit|quota)|quota_exceeded|quota\s+e
 export function asApiError(status, payload) {
   const code = String(payload?.code ?? payload?.error?.code ?? payload?.error_code ?? "")
   const msg = String(payload?.message ?? payload?.error?.message ?? (typeof payload?.error === "string" ? payload.error : "") ?? "")
+
+  // R17-7: the paid-only refusal is deterministic for the model named in the request — see PAID_ONLY.
+  // It must be checked first: the same body also matches POOL_CAPACITY ("unavailable for free"), and
+  // reporting capacity makes the host retry an answer that can never arrive.
+  if (PAID_ONLY.test(code) || PAID_ONLY.test(msg)) {
+    const slug = String(msg).match(/use this slug instead:\s*(\S+)/i)?.[1]
+    return new ApiError(
+      404,
+      CODES.modelUnavailable,
+      `${msg || "该模型不在免费池里"}`,
+      slug ? { suggestedModel: slug } : {},
+    )
+  }
 
   // R14-5: capacity refusal first — it must NOT become a model-shelving 404 (see POOL_CAPACITY).
   if (POOL_CAPACITY.test(code) || POOL_CAPACITY.test(msg))

@@ -87,7 +87,7 @@ test("SSE upstream is rebuilt into OpenAI chunks and terminated with [DONE]", as
 test("the free-pool capacity refusal is a retryable 429, NOT a model-shelving 404 (R14-5)", async () => {
   // Measured: identical requests answer 200 ~3% of the time, and the refusal text itself says the paid
   // route is live. Shelving the model on it removed even that 3% for the whole shelve window.
-  const fetchImpl = fakeFetch([jsonRes({ error: "This model is unavailable for free. The paid version is available now - use this slug instead: foo/bar" }, 404)])
+  const fetchImpl = fakeFetch([jsonRes({ error: "This model is unavailable for free." }, 404)])
   const relay = createRelay({ fetchImpl })
   const res = await relay("https://x/v1/chat/completions", chatInit({ model: "claude-opus-5.5", messages: [{ role: "user", content: "hi" }] }))
   assert.equal(res.status, 429)
@@ -95,6 +95,39 @@ test("the free-pool capacity refusal is a retryable 429, NOT a model-shelving 40
   assert.equal(json.error.code, "rate_limited")
   assert.ok(Number(res.headers.get("retry-after")) > 0, "a retryable verdict must carry Retry-After")
   assert.equal(res.headers.get("x-magpie-sign-in"), "kept")
+})
+
+test("a paid-only refusal (it names a replacement slug) is a model-level 404, never a retried 429 (R17-7)", async () => {
+  // Production 2026-12-12 19:18–19:21: this exact body spent 51 s / 70 s / 53 s and a fourth host retry,
+  // ending 499 at 199 997 ms, because it was reported as pool capacity — an answer that cannot arrive.
+  const paidOnly = "This model is unavailable for free. The paid version is available now - use this slug instead: the AI service/the AI service-5.5-flash-preview"
+  const fetchImpl = fakeFetch([jsonRes({ error: paidOnly }, 404)])
+  const started = Date.now()
+  const relay = createRelay({ fetchImpl, options: { race: 1, rounds: 1, grace: 0, deadline: 5000 } })
+  const res = await relay("https://x/v1/chat/completions", chatInit({ model: "glm-5.2", messages: [{ role: "user", content: "hi" }] }))
+  assert.equal(res.status, 404)
+  const json = await res.json()
+  assert.equal(json.error.code, "model_unavailable")
+  assert.match(json.error.message, /use this slug instead/u)
+  assert.equal(res.headers.get("retry-after"), null, "a model-level verdict must not invite a retry")
+  assert.equal(res.headers.get("x-magpie-sign-in"), "kept")
+  assert.ok(Date.now() - started < 4000, "must not sit through a retry ladder")
+})
+
+test("a paid-only refusal does not cool the whole pool down (R17-7)", async () => {
+  // Two paid-only turns used to feed emptyStreak; with the pool cooled, every other model answered 429
+  // even though only one model was ever paid-only.
+  const paidOnly = "This model is unavailable for free. The paid version is available now - use this slug instead: a/b"
+  const fetchImpl = fakeFetch([jsonRes({ error: paidOnly }, 404), jsonRes({ error: paidOnly }, 404)])
+  const relay = createRelay({ fetchImpl, options: { race: 1, rounds: 1, grace: 0, deadline: 5000 } })
+  for (let i = 0; i < 2; i += 1) {
+    const res = await relay("https://x/v1/chat/completions", chatInit({ model: "glm-5.2", messages: [{ role: "user", content: "hi" }] }))
+    assert.equal(res.status, 404, `turn ${i + 1}`)
+    assert.equal((await res.json()).error.code, "model_unavailable", `turn ${i + 1}`)
+  }
+  // A healthy model must still be reachable afterwards — no fabricated pool-wide 429.
+  const ok = await relay("https://x/v1/chat/completions", chatInit({ model: "glm-5.1", messages: [{ role: "user", content: "hi" }] }))
+  assert.notEqual(ok.status, 429, "a single paid-only model must not shut the shared pool")
 })
 
 test("a genuinely missing model still maps to 404 model_unavailable (R14-5 boundary)", async () => {
@@ -123,7 +156,7 @@ test("quota exhaustion carries 额度 words and a longer retry-after so the gate
 })
 
 test("a capacity refusal keeps the account signed in (x-magpie-sign-in: kept)", async () => {
-  const fetchImpl = fakeFetch([jsonRes({ error: "This model is unavailable for free. use this slug instead: a/b" }, 404)])
+  const fetchImpl = fakeFetch([jsonRes({ error: "This model is unavailable for free. try again later" }, 404)])
   const relay = createRelay({ fetchImpl, options: { race: 1, rounds: 1, grace: 0 } })
   const res = await relay("https://x/v1/chat/completions", chatInit({ model: "sol", messages: [{ role: "user", content: "hi" }] }))
   assert.equal(res.status, 429)
@@ -139,7 +172,7 @@ test("5xx burns the single race round (8 identical requests) and surfaces the 50
 })
 
 test("a turn that outlives its budget answers with the last real refusal, not 'no answer'", async () => {
-  const refusal = "This model is unavailable for free. The paid version is available now - use this slug instead: foo/bar"
+  const refusal = "This model is unavailable for free. Please retry later."
   // Hangs like a real socket: only the relay's own deadline abort ends it.
   const hangForever = (init) => new Promise((_, reject) => init?.signal?.addEventListener("abort", () => reject(new Error("aborted"))))
   let hang = false
@@ -246,8 +279,8 @@ test("with nothing to quote, a spent budget is an explicit timeout", async () =>
 test("a 404 on some requests and a 200 on another is a success, not a refusal", async () => {
   // The pool answers 404 ~97% of the time; one 200 inside the batch is all it takes.
   const fetchImpl = fakeFetch([
-    jsonRes({ error: "This model is unavailable for free. The paid version is available now - use this slug instead: foo/bar" }, 404),
-    jsonRes({ error: "This model is unavailable for free. The paid version is available now - use this slug instead: foo/bar" }, 404),
+    jsonRes({ error: "This model is unavailable for free. Please retry later." }, 404),
+    jsonRes({ error: "This model is unavailable for free. Please retry later." }, 404),
     jsonRes({ content: "made it" }),
   ])
   const relay = createRelay({ fetchImpl })
@@ -276,7 +309,7 @@ test("an error envelope inside a 200 SSE stream is reported, not swallowed", asy
 
 test("a shut pool cools down only after a real run of misses, then answers with zero requests (R14-1)", async () => {
   let calls = 0
-  const fetchImpl = async () => { calls++; return jsonRes({ error: "This model is unavailable for free. use this slug instead: a/b" }, 404)() }
+  const fetchImpl = async () => { calls++; return jsonRes({ error: "This model is unavailable for free. try again later" }, 404)() }
   const relay = createRelay({ fetchImpl })
   const init = chatInit({ model: "gpt-6-astra", messages: [{ role: "user", content: "hi" }] })
   // Two misses are the EXPECTED result of a ~3%-hit pool (0.97^6 ≈ 83%), so they must NOT shut it down.
@@ -298,7 +331,7 @@ test("a shut pool cools down only after a real run of misses, then answers with 
 
 test("cooldown survives a gateway re-boot: a fresh relay instance inherits the shared verdict (#11)", async () => {
   let calls = 0
-  const fetchImpl = async () => { calls++; return jsonRes({ error: "This model is unavailable for free. use this slug instead: a/b" }, 404)() }
+  const fetchImpl = async () => { calls++; return jsonRes({ error: "This model is unavailable for free. try again later" }, 404)() }
   const init = chatInit({ model: "gpt-6-astra", messages: [{ role: "user", content: "hi" }] })
   // Instance A (first gateway boot) burns the full run of empty turns -> establishes the cooldown.
   const a = createRelay({ fetchImpl })
@@ -316,7 +349,7 @@ test("one model's misses must not cool down a DIFFERENT model (R14-3 fault domai
   const calls = []
   const fetchImpl = async (_url, init) => {
     calls.push(JSON.parse(init.body).modelId)
-    return jsonRes({ error: "This model is unavailable for free. use this slug instead: a/b" }, 404)()
+    return jsonRes({ error: "This model is unavailable for free. try again later" }, 404)()
   }
   const relay = createRelay({ fetchImpl })
   const say = (model) => chatInit({ model, messages: [{ role: "user", content: "hi" }] })
@@ -976,7 +1009,7 @@ test("the default race width is 8 — the biggest lever on getting any answer at
 // routing log says status=429 ms=90009). The gateway reads 429 as rate-limiting, retries 4-5 hops,
 // and the user waits 240 s (usage.jsonl: status=499 ms=239993 — a real cancel).
 const POOL_REFUSAL = JSON.stringify({
-  error: "This model is unavailable for free. The paid version is available now - use this slug instead: the AI service/the AI service-5.5-flash-preview",
+  error: "This model is unavailable for free. Please retry later.",
 })
 const silent = () => new Promise(() => {}) // accepted the connection, then sat mute
 

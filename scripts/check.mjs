@@ -88,7 +88,7 @@ check(PROVIDER_NAME === "RusherAI", `PROVIDER_NAME 与显示名一致（${PROVID
   const j1 = await r1.json()
   check(r1.status === 200 && j1.choices?.[0]?.message?.content === "pong", "非流式上游 JSON 被包成 OpenAI completion")
 
-  const r2 = await mk(async () => json({ error: "This model is unavailable for free. use this slug instead: a/b" }, 404)())("https://x/v1/chat/completions", { method: "POST", body: JSON.stringify({ model: "claude-opus-5.5", messages: [{ role: "user", content: "hi" }] }) })
+  const r2 = await mk(async () => json({ error: "This model is unavailable for free. Please retry later." }, 404)())("https://x/v1/chat/completions", { method: "POST", body: JSON.stringify({ model: "claude-opus-5.5", messages: [{ role: "user", content: "hi" }] }) })
   const j2 = await r2.json()
   // R14-5: the free-pool refusal is stochastic capacity (~3% of identical requests answer 200), so it
   // must stay RETRYABLE. A model-shelving 404 here removed even that 3% for the whole shelve window.
@@ -110,7 +110,7 @@ check(PROVIDER_NAME === "RusherAI", `PROVIDER_NAME 与显示名一致（${PROVID
   let n = 0
   const r4b = await mk(async () => {
     n++
-    return n < 3 ? json({ error: "This model is unavailable for free. use this slug instead: a/b" }, 404)() : json({ content: "survived" })()
+    return n < 3 ? json({ error: "This model is unavailable for free. Please retry later." }, 404)() : json({ content: "survived" })()
   })("https://x/v1/chat/completions", { method: "POST", body: JSON.stringify({ model: "gpt-6-astra", messages: [{ role: "user", content: "hi" }], stream: false }) })
   check(r4b.status === 200 && (await r4b.json()).choices?.[0]?.message?.content === "survived", "同批里只要有一个 200 就算成功（免费池随机路由）")
 

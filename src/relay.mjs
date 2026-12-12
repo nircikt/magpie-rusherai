@@ -13,7 +13,7 @@
 // and a 404 only after 14-61 s. So one request in flight is a wasted turn: `raceUpstream` fires
 // a small identical batch and keeps the first 200, aborting the rest. Nothing is replayed after
 // bytes reached the client (that would duplicate an answer), and no answer is ever invented.
-import { asApiError, errorResponseOf, ApiError } from "./errors.mjs"
+import { asApiError, errorResponseOf, ApiError, CODES } from "./errors.mjs"
 import { CHAT_ENDPOINT, DEFAULT_MODEL, isKnownModel, SITE_ORIGIN, WORKER_ORIGIN } from "./provider.mjs"
 import { readFileSync, writeFileSync, renameSync, readdirSync, unlinkSync, mkdirSync } from "node:fs"
 import { tmpdir } from "node:os"
@@ -66,6 +66,7 @@ const VERDICT_CEILING_MS = 70_000  // measured 200 ceiling 61 s + 9 s margin
 const DEADLINE_MS = 105_000
 const REFUSAL_TTL_MS = 10 * 60_000 // how long an observed upstream refusal stays quotable
 const CODES_TIMEOUT = "upstream_timeout"
+const CODES_MODEL_UNAVAILABLE = CODES.modelUnavailable
 
 export const USER_AGENT =
   "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/158.0.0.0 Safari/537.36"
@@ -684,6 +685,11 @@ export function createRelay({ fetchImpl, options = {}, state }) {
       // A8: honour the upstream's own Retry-After when present (e.g. 3600) instead of the fixed 2/60
       // guess, so the gateway does not retry an exhausted pool too early.
       if (raced.retryAfter) { const ra = Number(raced.retryAfter); if (Number.isFinite(ra) && ra > 0) apiError.retryAfter = Math.min(MAX_RETRY_AFTER_S, Math.ceil(ra)) } // R14-2: cap (3600 seen upstream)
+      // R17-7: a paid-only refusal ("…the paid version is available now - use this slug instead: X") is
+      // model-level, and asApiError has already turned it into 404 model_unavailable. It says nothing
+      // about the shared free pool, so it must NOT feed the pool cooldown streak — otherwise two
+      // paid-only models would cool every other model down and every later turn would answer 429.
+      if (apiError.code === CODES_MODEL_UNAVAILABLE) return errorResponseOf(apiError)
       // R13-D1: this write lands BEFORE noteEmpty(), so a plain persist() here was the actual clobber:
       // a stale `st` (loaded at request start) overwrote another isolate's live cooldown with 0, and the
       // later noteEmpty then adopted nothing because the disk already read 0.
